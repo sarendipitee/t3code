@@ -1,6 +1,9 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import { resolveSubagentMetadata } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  formatDelegateRoleLabel,
+  resolveSubagentMetadata,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { formatSubagentEffort } from "@t3tools/client-runtime/state/thread-execution";
 import {
   type BadgedServerProvider,
@@ -41,6 +44,7 @@ type SubagentRowSubagent = Pick<
   | "remoteChild"
 > & {
   readonly driver?: OrchestrationV2Subagent["driver"] | undefined;
+  readonly role?: OrchestrationV2Subagent["role"] | undefined;
 };
 
 export function SubagentRow(props: {
@@ -320,21 +324,34 @@ function ResolvedSubagentMetadataSegments(props: {
   );
   const branchLabel = messages(msg({ context: "field label" })`Branch`);
   const effort = formatSubagentEffort({ modelSlug, modelSelection: selection, provider });
+  const roleLabel = formatDelegateRoleLabel(subagent.role, messages);
   return (
     <>
       {props.modelNamedOnce ? (
-        effort ? (
+        effort || roleLabel ? (
           <>
-            <Text className="text-xs text-foreground-muted">·</Text>
-            <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
-              {effort}
-            </Text>
+            {effort ? (
+              <>
+                <Text className="text-xs text-foreground-muted">·</Text>
+                <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
+                  {effort}
+                </Text>
+              </>
+            ) : null}
+            {roleLabel ? (
+              <>
+                <Text className="text-xs text-foreground-muted">·</Text>
+                <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
+                  {roleLabel}
+                </Text>
+              </>
+            ) : null}
           </>
         ) : null
       ) : (
         <SubagentProviderSegment
           provider={subagentProvider}
-          labels={[modelLabel, ...(effort ? [effort] : [])]}
+          labels={[modelLabel, ...(effort ? [effort] : []), ...(roleLabel ? [roleLabel] : [])]}
         />
       )}
       {workspace.map(({ label, value }) => (

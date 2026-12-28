@@ -108,6 +108,12 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { firstListedModel, replaceHiddenModel } from "@t3tools/shared/listedModels";
+import {
+  isDelegateRoleDisabled,
+  listAllDelegateRoles,
+  resolveDelegateRoleModelSelection,
+  resolveDelegateRolePrompt,
+} from "@t3tools/shared/delegateRoles";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { bareThreadLinkHref, formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -728,6 +734,19 @@ const selectsModel = (selection: ModelSelection, provider: ServerProvider, model
   (advertisedModel(provider, selection.model)?.slug ?? selection.model) ===
     (advertisedModel(provider, model)?.slug ?? model);
 
+function normalizeSavedModelOptions(
+  options: ReadonlyArray<ProviderOptionSelection> | undefined,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+): ReadonlyArray<ProviderOptionSelection> | undefined {
+  return withoutAgentModePicks(
+    knownOptions(
+      withLegacyFastMode(withLegacyUltracodeEffort(descriptors, options), descriptors),
+      descriptors,
+    ),
+    descriptors ?? [],
+  );
+}
+
 /**
  * The options the user saved with their default or fallback model, when an agent starts work on that
  * model. An agent's own mode is left out: a saved one must not widen what that work may do.
@@ -741,13 +760,7 @@ export function savedModelOptions(
     (selection) => selection !== null && selectsModel(selection, provider, model),
   );
   const descriptors = advertisedModel(provider, model)?.capabilities?.optionDescriptors;
-  return withoutAgentModePicks(
-    knownOptions(
-      withLegacyFastMode(withLegacyUltracodeEffort(descriptors, saved?.options), descriptors),
-      descriptors,
-    ),
-    descriptors ?? [],
-  );
+  return normalizeSavedModelOptions(saved?.options, descriptors);
 }
 
 /** Skip checks without descriptors; reject duplicate IDs because consumers disagree on precedence. */
@@ -2378,6 +2391,7 @@ const make = Effect.gen(function* () {
     /** Where the work runs, when that is not the parent's project. */
     readonly projectId?: ProjectId | undefined;
     readonly target: OrchestratorMcpTarget | undefined;
+    readonly configuredDefaultSelection?: ModelSelection | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
@@ -2462,10 +2476,24 @@ const make = Effect.gen(function* () {
         `Provider ${instanceId} has no model available for inheritance.`,
       );
     }
+    const catalogSwitchOptions =
+      input.target?.options?.length === 0
+        ? []
+        : input.configuredDefaultSelection?.options === undefined
+          ? input.target?.options
+          : input.target?.options === undefined
+            ? input.configuredDefaultSelection.options
+            : [
+                ...new Map(
+                  [...input.configuredDefaultSelection.options, ...input.target.options].map(
+                    (option) => [option.id, option],
+                  ),
+                ).values(),
+              ];
     const optionCatalogModel =
       requestedModel === undefined
         ? undefined
-        : modelCatalogSwitchedByOptions(provider, model, input.target?.options);
+        : modelCatalogSwitchedByOptions(provider, model, catalogSwitchOptions);
     if (
       requestedModel !== undefined &&
       optionCatalogModel === undefined &&
@@ -2498,7 +2526,9 @@ const make = Effect.gen(function* () {
     }
 
     let options: ReadonlyArray<ProviderOptionSelection> | undefined;
-    if (selectsModel(inheritedSelection, provider, model)) {
+    if (input.configuredDefaultSelection !== undefined) {
+      options = normalizeSavedModelOptions(input.configuredDefaultSelection.options, descriptors);
+    } else if (selectsModel(inheritedSelection, provider, model)) {
       options = knownOptions(
         withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
         descriptors,
@@ -2534,7 +2564,11 @@ const make = Effect.gen(function* () {
       );
     }
     // A parent on this model without a saved tier runs on the configured one, and its child matches it.
-    if (!selectsModel(inheritedSelection, provider, model) || requestedOptions?.length === 0) {
+    if (
+      input.configuredDefaultSelection !== undefined ||
+      !selectsModel(inheritedSelection, provider, model) ||
+      requestedOptions?.length === 0
+    ) {
       options = withoutUnrequestedFastTier(options, descriptors);
     }
     return {
@@ -3869,10 +3903,68 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const hasExplicitTarget =
+        input.target?.providerInstanceId !== undefined ||
+        input.target?.driverKind !== undefined ||
+        input.target?.model !== undefined;
+      // A receipt replay starts no work: dispatch replays the committed command,
+      // so it must not depend on current settings or the parent's provider catalog.
+      const { roleDisabled, roleUnknown, resolvedDelegateDefault, rolePrefix } =
+        isRetryOfAcceptedDelegation
+          ? {
+              roleDisabled: false,
+              roleUnknown: false,
+              resolvedDelegateDefault: null,
+              rolePrefix: null,
+            }
+          : yield* serverSettings.getSettings.pipe(
+              Effect.map((settings) => {
+                const resolved = resolveProjectSettings(settings, parent.thread.projectId).settings;
+                return {
+                  roleDisabled: isDelegateRoleDisabled(resolved, input.role),
+                  roleUnknown:
+                    input.role !== undefined &&
+                    !listAllDelegateRoles(resolved).some((role) => role.id === input.role),
+                  resolvedDelegateDefault: hasExplicitTarget
+                    ? null
+                    : resolveDelegateRoleModelSelection(resolved, input.role),
+                  rolePrefix: resolveDelegateRolePrompt(
+                    settings,
+                    parent.thread.projectId,
+                    input.role,
+                  ),
+                };
+              }),
+              Effect.mapError(() =>
+                failure("orchestration_error", "Unable to read server settings."),
+              ),
+            );
+      if (roleDisabled) {
+        return yield* failure("invalid_request", `Delegation role "${input.role}" is disabled.`);
+      }
+      if (roleUnknown) {
+        return yield* failure(
+          "invalid_request",
+          `Delegation role "${input.role}" is not configured.`,
+        );
+      }
+      const configuredDefaultSelection =
+        isRetryOfAcceptedDelegation || hasExplicitTarget || resolvedDelegateDefault === null
+          ? undefined
+          : resolvedDelegateDefault;
+      const effectiveTarget =
+        configuredDefaultSelection === undefined
+          ? input.target
+          : {
+              ...input.target,
+              providerInstanceId: configuredDefaultSelection.instanceId,
+              model: configuredDefaultSelection.model,
+            };
       const target = yield* resolveTargetRechecking({
         parent,
         projectId: otherProject?.id,
-        target: input.target,
+        target: isRetryOfAcceptedDelegation ? input.target : effectiveTarget,
+        configuredDefaultSelection,
         providers,
         cwd: otherProject?.workspaceRoot ?? (yield* parentWorkspaceCwd(parent)),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
@@ -3990,6 +4082,8 @@ const make = Effect.gen(function* () {
         };
       }
       const parentNodeId = parentRun.rootNodeId;
+      // Avoid leaking a configured role prompt prefix into the subagent title when title is omitted.
+      const effectiveTitle = title ?? (rolePrefix ? firstLineTitle(input.task) : undefined);
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -4007,8 +4101,9 @@ const make = Effect.gen(function* () {
               ...(otherProject === undefined ? {} : { projectId: otherProject.id }),
               parentRunId: parentRun.id,
               parentNodeId,
-              task: taskPrompt(input),
-              ...(title === undefined ? {} : { title }),
+              task: taskPrompt(input, rolePrefix),
+              ...(effectiveTitle === undefined ? {} : { title: effectiveTitle }),
+              ...(input.role === undefined ? {} : { role: input.role }),
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,

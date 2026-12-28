@@ -149,3 +149,56 @@ describe("settingInheritanceLayers agent feedback", () => {
     ]);
   });
 });
+
+describe("settingInheritanceLayers delegation", () => {
+  it("labels default delegation model inheritance and delegate roles defaults", () => {
+    const defaultLayers = settingInheritanceLayers(
+      {
+        environmentId,
+        label: "Laptop",
+        projectId: null,
+        ...resolveProjectSettings(DEFAULT_SERVER_SETTINGS, projectId),
+      },
+      DEFAULT_SERVER_SETTINGS,
+      "defaultDelegateModelSelection",
+    );
+    expect(defaultLayers.map((layer) => [layer.key, layer.value, layer.effective])).toEqual([
+      ["environment", "Inherits", false],
+      ["built-in", "Inherit from parent thread", true],
+    ]);
+
+    const rolesDefaultLayers = settingInheritanceLayers(
+      {
+        environmentId,
+        label: "Laptop",
+        projectId: null,
+        ...resolveProjectSettings(DEFAULT_SERVER_SETTINGS, projectId),
+      },
+      DEFAULT_SERVER_SETTINGS,
+      "delegateRoles",
+    );
+    expect(rolesDefaultLayers.map((layer) => [layer.key, layer.value, layer.effective])).toEqual([
+      ["environment", "Inherits", false],
+      ["built-in", "Default", true],
+    ]);
+
+    const customized = {
+      ...DEFAULT_SERVER_SETTINGS,
+      delegateRoles: { reviewer: { prompt: "Audit diffs." } },
+    };
+    const rolesCustomLayers = settingInheritanceLayers(
+      {
+        environmentId,
+        label: "Laptop",
+        projectId: null,
+        ...resolveProjectSettings(customized, projectId),
+      },
+      customized,
+      "delegateRoles",
+    );
+    expect(rolesCustomLayers.map((layer) => [layer.key, layer.value, layer.effective])).toEqual([
+      ["environment", "Custom", true],
+      ["built-in", "Default", false],
+    ]);
+  });
+});

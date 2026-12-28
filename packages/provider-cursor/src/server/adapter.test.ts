@@ -146,6 +146,7 @@ const seedMcpSession = Effect.fn("CursorTest.seedMcpSession")(function* (
     readonly browserToolsAvailable?: boolean;
     readonly capabilities?: ReadonlyArray<string>;
     readonly disabledSkills?: ReadonlyArray<string>;
+    readonly configuredDelegationTarget?: boolean;
   } = {},
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -157,6 +158,7 @@ const seedMcpSession = Effect.fn("CursorTest.seedMcpSession")(function* (
     endpoint: "http://127.0.0.1:43123/mcp",
     authorizationHeader: "Bearer synthetic-cursor-token",
     browserToolsAvailable: options.browserToolsAvailable ?? true,
+    configuredDelegationTarget: options.configuredDelegationTarget ?? false,
     ...(options.capabilities === undefined
       ? {}
       : { capabilities: new Set(options.capabilities as ReadonlyArray<"device" | "preview">) }),
@@ -942,7 +944,10 @@ describe("CursorAdapter", () => {
       let durableInstructions: string | undefined;
 
       const setDeviceAccess = (device: boolean) =>
-        seedMcpSession(threadId, { capabilities: device ? ["device", "preview"] : [] });
+        seedMcpSession(threadId, {
+          capabilities: device ? ["device", "preview"] : [],
+          configuredDelegationTarget: true,
+        });
 
       let { harness, thread } = yield* openCursorHarness({
         threadId,
@@ -1080,7 +1085,10 @@ describe("CursorAdapter", () => {
 
       yield* setDeviceAccess(true);
       assert.deepEqual(yield* send(false, true), told(true, true, true));
-      assert.include(sentMessages.at(-1)!, "Use `delegate_task` for subagents");
+      assert.include(
+        sentMessages.at(-1)!,
+        "Delegate subagents, parallel work, and background tasks with `delegate_task",
+      );
       assert.deepEqual(yield* send(), told(false, false, false));
       yield* reopen();
       assert.deepEqual(
@@ -1238,7 +1246,10 @@ describe("CursorAdapter", () => {
       yield* reopen();
       assert.deepEqual(yield* send(), told(false, false, true));
       assert.deepEqual(yield* send(), told(false, false, false));
-      assert.include(durableInstructions, "Use `delegate_task` for subagents");
+      assert.include(
+        durableInstructions,
+        "Delegate subagents, parallel work, and background tasks with `delegate_task",
+      );
       assert.include(durableInstructions, "## T3 Code devices");
       teamBlocksT3 = true;
       yield* send();

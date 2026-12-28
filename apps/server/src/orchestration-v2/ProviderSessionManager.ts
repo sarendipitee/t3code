@@ -1,7 +1,11 @@
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { resolveEnabledDelegateRoles } from "@t3tools/shared/delegateRoles";
+import {
+  hasConfiguredDelegateModelSelection,
+  resolveProjectSettings,
+} from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   ProviderSessionId,
@@ -717,6 +721,8 @@ export const layerWithOptions = (
               mcpProject: undefined,
               browser: true,
               device: false,
+              configuredDelegationTarget: false,
+              delegateRoles: undefined,
               tools: EMPTY_MCP_PROVIDER_SESSION_TOOLS,
             };
           let settingsRead: ServerSettingsValue | undefined;
@@ -732,6 +738,8 @@ export const layerWithOptions = (
                 mcpGatewayEnabled: false,
                 browser: false,
                 device: false,
+                configuredDelegationTarget: false,
+                delegateRoles: undefined,
                 tools: agentTools([], off.disabledSkills, off.disabledAgentMcpServers),
               };
             }
@@ -739,6 +747,11 @@ export const layerWithOptions = (
               mcpProject: mcpProjectFor(settings, thread),
               tools: resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
             };
+            const configuredDelegationTarget = hasConfiguredDelegateModelSelection(
+              settings,
+              thread.projectId,
+            );
+            const delegateRoles = resolveEnabledDelegateRoles(settings, thread.projectId);
             const entries = Object.values(settings.projectSettingsOverrides);
             const browserOverridden = entries.some(
               (entry) => entry.enableAgentBrowserAccess !== undefined,
@@ -755,6 +768,8 @@ export const layerWithOptions = (
                   // Tool settings are keyed by id, so they apply without the project.
                   ...mcp,
                   browser: browserOverridden ? false : settings.enableAgentBrowserAccess,
+                  configuredDelegationTarget,
+                  delegateRoles,
                   device:
                     settings.enableDeviceSupport &&
                     !deviceOverridden &&
@@ -765,6 +780,8 @@ export const layerWithOptions = (
             return {
               ...mcp,
               browser: effective.enableAgentBrowserAccess,
+              configuredDelegationTarget,
+              delegateRoles,
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
             };
           }).pipe(
@@ -795,6 +812,8 @@ export const layerWithOptions = (
                   browser: false,
                   device: false,
                   mcpProject: undefined,
+                  configuredDelegationTarget: false,
+                  delegateRoles: undefined,
                   tools: agentTools([], [...lastKnown, ...threadOff], serversOff),
                 };
               }),
@@ -1005,6 +1024,8 @@ export const layerWithOptions = (
               mcpProject,
               browser: browserToolsAvailable,
               device: deviceToolsAvailable,
+              configuredDelegationTarget,
+              delegateRoles,
               tools: configured,
             } = yield* agentAccessSettings(threadId);
             const routedFingerprint = mcpGatewayEnabled ? configured.fingerprint : undefined;
@@ -1081,15 +1102,17 @@ export const layerWithOptions = (
                 (resolved.thread.subagent === true) === subagent &&
                 resolved.capabilities.has("captain") === captain
               ) {
-                // The credential stays; the user's tools are re-read on
-                // every prepare so a reopened process picks up an edit. Routing reads the
-                // secret store, so an interruption before the caller gets the credential
-                // releases the reservation, as during resolution.
+                // The credential stays; mcpProject, delegation prompt settings, and the user's
+                // tools are re-read on every prepare so a reopened process picks up edits.
+                const { delegateRoles: _previousDelegateRoles, ...existingWithoutDelegateRoles } =
+                  existing;
                 yield* Effect.gen(function* () {
                   yield* mcpSessions.set({
-                    ...existing,
+                    ...existingWithoutDelegateRoles,
                     mcpProject,
                     ...gatewayHooks(threadId, routedFingerprint),
+                    configuredDelegationTarget,
+                    ...(delegateRoles === undefined ? {} : { delegateRoles }),
                     tools: yield* routeThroughGateway(existing, tools),
                   });
                 }).pipe(
@@ -1125,6 +1148,8 @@ export const layerWithOptions = (
               subagent,
               mcpProject,
               ...gatewayHooks(threadId, routedFingerprint),
+              configuredDelegationTarget,
+              ...(delegateRoles === undefined ? {} : { delegateRoles }),
               tools: yield* routeThroughGateway(credential.config, tools),
               hasPendingWake: Effect.gen(function* () {
                 // Before the watches: a command gone from here has already ended its watch.
@@ -1165,7 +1190,6 @@ export const layerWithOptions = (
                 );
               }).pipe(Effect.orElseSucceed(() => false)),
             });
-            reserveMcpCredential(threadId, credential.config.providerSessionId);
             return { mcpCredentialId: credential.config.providerSessionId, issued: true };
           }),
         );
@@ -1191,6 +1215,24 @@ export const layerWithOptions = (
                 }),
               ),
             );
+      const clearMcpSessionIfUnreferenced = (
+        threadId: ThreadId,
+        mcpCredentialId: string,
+        excludeRuntime?: ProviderAdapter.ProviderAdapterSessionRuntime,
+      ) =>
+        Ref.get(sessions).pipe(
+          Effect.flatMap((current) =>
+            isMcpCredentialReserved(threadId, mcpCredentialId) ||
+            Array.from(current.values()).some(
+              (other) =>
+                other.runtime !== excludeRuntime &&
+                ((excludeRuntime !== undefined && other.attachedThreadIds.has(threadId)) ||
+                  other.mcpCredentialIdByThread.get(threadId) === mcpCredentialId),
+            )
+              ? Effect.void
+              : clearMcpSession(threadId, mcpCredentialId),
+          ),
+        );
 
       const subscriberReleaseCleanup = new WeakMap<
         Queue.Queue<ProviderSessionEventSignal, Cause.Done>,
@@ -2697,9 +2739,10 @@ export const layerWithOptions = (
               yield* cancelIdleFiber(attached.idleFiber);
               const prepared = yield* prepareMcpSession(input);
               preparedForCleanup = prepared;
+              let recorded = true;
               if (prepared.mcpCredentialId !== undefined) {
                 const mcpCredentialId = prepared.mcpCredentialId;
-                const recorded = yield* Ref.modify(sessions, (current) => {
+                recorded = yield* Ref.modify(sessions, (current) => {
                   const key = sessionKey(input.providerSessionId);
                   const entry = current.get(key);
                   if (entry === undefined || !entry.attachedThreadIds.has(input.threadId)) {
@@ -2712,21 +2755,37 @@ export const layerWithOptions = (
                   return [true, updated] as const;
                 });
                 // Detached while preparing: its detach found no credential to end, so this does.
-                if (!recorded && Option.isSome(mcpGateway)) {
-                  yield* mcpGateway.value.revokeCredential(mcpCredentialId);
+                if (!recorded) {
+                  if (Option.isSome(mcpGateway)) {
+                    yield* mcpGateway.value.revokeCredential(mcpCredentialId);
+                  }
+                  dropReservation();
+                  yield* clearMcpSessionIfUnreferenced(input.threadId, mcpCredentialId);
                 }
               }
-              const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
-              if (entry !== undefined) {
-                yield* withActivityError(
-                  input.providerSessionId,
-                  writeProviderSessionEvents({
-                    runtime: entry.runtime,
-                    threadIds: [input.threadId],
-                    type: "provider-session.attached",
-                    payload: entry.runtime.providerSession,
-                  }),
-                );
+              if (recorded) {
+                const key = sessionKey(input.providerSessionId);
+                const entry = (yield* Ref.get(sessions)).get(key);
+                if (entry !== undefined && entry.attachedThreadIds.has(input.threadId)) {
+                  yield* withActivityError(
+                    input.providerSessionId,
+                    writeProviderSessionEvents({
+                      runtime: entry.runtime,
+                      threadIds: [input.threadId],
+                      type: "provider-session.attached",
+                      payload: entry.runtime.providerSession,
+                      onlyIf: Ref.get(sessions).pipe(
+                        Effect.map((current) => {
+                          const live = current.get(key);
+                          return (
+                            live?.openGeneration === entry.openGeneration &&
+                            live.attachedThreadIds.has(input.threadId)
+                          );
+                        }),
+                      ),
+                    }),
+                  );
+                }
               }
             }
           }).pipe(
@@ -2775,9 +2834,17 @@ export const layerWithOptions = (
               ),
             ),
           );
-          return threadAttachment
-            .withLock(threadAttachmentKey(input), attach)
-            .pipe(Effect.ensuring(Effect.sync(dropReservation)));
+          return threadAttachment.withLock(threadAttachmentKey(input), attach).pipe(
+            Effect.ensuring(
+              Effect.suspend(() => {
+                dropReservation();
+                const id = preparedForCleanup?.mcpCredentialId;
+                return id === undefined
+                  ? Effect.void
+                  : clearMcpSessionIfUnreferenced(input.threadId, id);
+              }),
+            ),
+          );
         });
 
       // Marks only the entry this runtime belongs to: a released or replaced session must not
@@ -4424,145 +4491,173 @@ export const layerWithOptions = (
                   dropMcpCredentialReservation(input.threadId, mcpCredentialId);
                 }
               });
-              const sessionScope = yield* Scope.fork(sessionScopes);
-              // Keep port discovery scanning while any provider session is open, including ACP/Muse.
-              if (Option.isSome(portDiscovery)) {
-                const releaseAgent = portDiscovery.value.trackAgent();
-                yield* Scope.addFinalizer(sessionScope, Effect.sync(releaseAgent));
-              }
-              // Added before the adapter's finalizers so it runs after them: the pump drains shutdown events first.
-              const sessionClosed = yield* Deferred.make<void>();
-              yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
-              yield* agentScope.clear(input.threadId);
-              const viewedIdlePolicy = adapter.viewedIdlePolicy?.();
-              const requestIdleRelease =
-                adapter.requiresInstallationWhileRunning || adapter.superseded !== undefined
-                  ? yield* Deferred.make<void>()
-                  : undefined;
-              const superseded =
-                adapter.superseded === undefined ? undefined : yield* Deferred.make<void>();
-              if (requestIdleRelease && adapter.superseded && superseded) {
-                // A model-list edit lets the running turn finish, then reopens on the new catalog.
-                yield* adapter.superseded.pipe(
-                  Effect.andThen(Deferred.succeed(superseded, undefined)),
-                  Effect.andThen(Deferred.succeed(requestIdleRelease, undefined)),
-                  Effect.forkIn(sessionScope),
-                );
-              }
-              const runtime = yield* installationGate
-                .execute(
-                  input.modelSelection.instanceId,
-                  adapter.openSession({
-                    threadId: input.threadId,
-                    providerSessionId: input.providerSessionId,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                    initialTurnAllowsPromptSuggestions:
-                      input.initialTurnAllowsPromptSuggestions === true,
-                    promptSuggestions: promptSuggestionsEnabled,
-                    backgroundCompaction: backgroundCompactionEnabled,
-                    ...(input.resumeFromSession === undefined
-                      ? {}
-                      : { resumeFromSession: input.resumeFromSession }),
-                    ...(input.initialNativeThreadId === undefined
-                      ? {}
-                      : { initialNativeThreadId: input.initialNativeThreadId }),
-                    ...(input.requireExistingSession === true
-                      ? { requireExistingSession: true }
-                      : {}),
-                    ...(input.initialProviderItemIdentityVersion === undefined
-                      ? {}
-                      : {
-                          initialProviderItemIdentityVersion:
-                            input.initialProviderItemIdentityVersion,
-                        }),
-                  }),
-                  requestIdleRelease && adapter.requiresInstallationWhileRunning
-                    ? { scope: sessionScope, requestIdleRelease, closed: sessionClosed }
-                    : undefined,
-                )
-                .pipe(
-                  Effect.provideService(Scope.Scope, sessionScope),
-                  // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
-                  Effect.onError(() =>
-                    dropReservation.pipe(
-                      Effect.andThen(
-                        prepared.issued
-                          ? clearMcpSession(input.threadId, mcpCredentialId)
-                          : Effect.void,
-                      ),
-                      Effect.ensuring(
-                        closeScopeWithin(sessionScope, {
+              let sessionScope: Scope.Closeable | undefined;
+              let publishedEntry: LiveSessionEntry | undefined;
+              const cleanupUnpublishedOpen = Effect.suspend(() => {
+                const published = publishedEntry;
+                const discard =
+                  published === undefined
+                    ? Effect.void
+                    : Ref.modify(sessions, (current) => {
+                        if (current.get(key)?.openGeneration !== published.openGeneration) {
+                          return [false, current] as const;
+                        }
+                        const updated = new Map(current);
+                        updated.delete(key);
+                        if (latestOpenGeneration.get(key) === published.openGeneration) {
+                          latestOpenGeneration.delete(key);
+                        }
+                        return [true, updated] as const;
+                      }).pipe(Effect.asVoid);
+                return discard.pipe(
+                  Effect.andThen(dropReservation),
+                  Effect.andThen(
+                    mcpCredentialId === undefined
+                      ? Effect.void
+                      : clearMcpSessionIfUnreferenced(input.threadId, mcpCredentialId),
+                  ),
+                  Effect.ensuring(
+                    sessionScope === undefined
+                      ? Effect.void
+                      : closeScopeWithin(sessionScope, {
                           providerSessionId: input.providerSessionId,
                           reason: "open_failed",
                         }),
-                      ),
-                    ),
                   ),
-                  Effect.mapError(
-                    (cause) =>
-                      new ProviderSessionOpenError({
-                        instanceId: input.modelSelection.instanceId,
-                        providerSessionId: input.providerSessionId,
-                        cause,
-                      }),
-                  ),
-                  withMetrics({
-                    counter: providerSessionsTotal,
-                    attributes: { provider: adapter.driver, operation: "open" },
-                  }),
                 );
-              const eventSubscribers = yield* Ref.make<ReadonlyMap<number, SessionSubscriber>>(
-                new Map(),
-              );
-              const preparingCompactions = yield* Ref.make(0);
-              const readyCompactions = yield* Ref.make<ReadonlySet<string>>(new Set());
-              const exposedRuntime = decorateRuntime(
-                runtime,
-                eventSubscribers,
-                preparingCompactions,
-                readyCompactions,
-              );
-              const shared =
-                runtime.providerSession.capabilities.sessions
-                  .supportsMultipleProviderThreadsPerSession;
-              const entry: LiveSessionEntry = {
-                openedCwd: cwd,
-                attachedThreadIds: new Set([input.threadId]),
-                loadedProviderThreadKeyByThread: new Map(),
-                mcpCredentialIdByThread:
-                  mcpCredentialId === undefined
-                    ? new Map()
-                    : new Map([[input.threadId, mcpCredentialId]]),
-                supportsMultipleProviderThreads: shared,
-                viewedIdlePolicy,
-                runtime,
-                exposedRuntime,
-                eventSubscribers,
-                preparingCompactions,
-                readyCompactions,
-                requestEventPermit: yield* Semaphore.make(1),
-                scope: sessionScope,
-                openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
-                requestIdleRelease,
-                superseded,
-                busyTurns: new Set(),
-                idleFiber: null,
-                pinnedSinceMs: null,
-                idleThreadUnloads: new Map(),
-                internetAddressByThread: new Map(),
-                backgroundTaskRuns: makeBackgroundTaskRuns(),
-                openScopes: new Set(),
-              };
-              // Publish the entry and its generation in one step, so an interruption cannot leave a
-              // live replacement whose release still looks stale.
-              yield* Ref.update(sessions, (current) => {
-                const updated = new Map(current);
-                updated.set(key, entry);
-                latestOpenGeneration.set(key, entry.openGeneration);
-                return updated;
               });
-              yield* dropReservation;
+              const { entry, sessionClosed } = yield* Effect.gen(function* () {
+                const forkedScope = yield* Scope.fork(sessionScopes);
+                sessionScope = forkedScope;
+                // Keep port discovery scanning while any provider session is open, including ACP/Muse.
+                if (Option.isSome(portDiscovery)) {
+                  const releaseAgent = portDiscovery.value.trackAgent();
+                  yield* Scope.addFinalizer(forkedScope, Effect.sync(releaseAgent));
+                }
+                // Added before the adapter's finalizers so it runs after them: the pump drains shutdown events first.
+                const sessionClosed = yield* Deferred.make<void>();
+                yield* Scope.addFinalizer(forkedScope, Deferred.done(sessionClosed, Exit.void));
+                yield* agentScope.clear(input.threadId);
+                const viewedIdlePolicy = adapter.viewedIdlePolicy?.();
+                const requestIdleRelease =
+                  adapter.requiresInstallationWhileRunning || adapter.superseded !== undefined
+                    ? yield* Deferred.make<void>()
+                    : undefined;
+                const superseded =
+                  adapter.superseded === undefined ? undefined : yield* Deferred.make<void>();
+                if (requestIdleRelease && adapter.superseded && superseded) {
+                  // A model-list edit lets the running turn finish, then reopens on the new catalog.
+                  yield* adapter.superseded.pipe(
+                    Effect.andThen(Deferred.succeed(superseded, undefined)),
+                    Effect.andThen(Deferred.succeed(requestIdleRelease, undefined)),
+                    Effect.forkIn(forkedScope),
+                  );
+                }
+                const runtime = yield* installationGate
+                  .execute(
+                    input.modelSelection.instanceId,
+                    adapter.openSession({
+                      threadId: input.threadId,
+                      providerSessionId: input.providerSessionId,
+                      modelSelection: input.modelSelection,
+                      runtimePolicy: input.runtimePolicy,
+                      initialTurnAllowsPromptSuggestions:
+                        input.initialTurnAllowsPromptSuggestions === true,
+                      promptSuggestions: promptSuggestionsEnabled,
+                      backgroundCompaction: backgroundCompactionEnabled,
+                      ...(input.resumeFromSession === undefined
+                        ? {}
+                        : { resumeFromSession: input.resumeFromSession }),
+                      ...(input.initialNativeThreadId === undefined
+                        ? {}
+                        : { initialNativeThreadId: input.initialNativeThreadId }),
+                      ...(input.requireExistingSession === true
+                        ? { requireExistingSession: true }
+                        : {}),
+                      ...(input.initialProviderItemIdentityVersion === undefined
+                        ? {}
+                        : {
+                            initialProviderItemIdentityVersion:
+                              input.initialProviderItemIdentityVersion,
+                          }),
+                    }),
+                    requestIdleRelease && adapter.requiresInstallationWhileRunning
+                      ? { scope: forkedScope, requestIdleRelease, closed: sessionClosed }
+                      : undefined,
+                  )
+                  .pipe(
+                    Effect.provideService(Scope.Scope, forkedScope),
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
+                    ),
+                    withMetrics({
+                      counter: providerSessionsTotal,
+                      attributes: { provider: adapter.driver, operation: "open" },
+                    }),
+                  );
+                const eventSubscribers = yield* Ref.make<ReadonlyMap<number, SessionSubscriber>>(
+                  new Map(),
+                );
+                const preparingCompactions = yield* Ref.make(0);
+                const readyCompactions = yield* Ref.make<ReadonlySet<string>>(new Set());
+                const exposedRuntime = decorateRuntime(
+                  runtime,
+                  eventSubscribers,
+                  preparingCompactions,
+                  readyCompactions,
+                );
+                const shared =
+                  runtime.providerSession.capabilities.sessions
+                    .supportsMultipleProviderThreadsPerSession;
+                const newEntry: LiveSessionEntry = {
+                  openedCwd: cwd,
+                  attachedThreadIds: new Set([input.threadId]),
+                  loadedProviderThreadKeyByThread: new Map(),
+                  mcpCredentialIdByThread:
+                    mcpCredentialId === undefined
+                      ? new Map()
+                      : new Map([[input.threadId, mcpCredentialId]]),
+                  supportsMultipleProviderThreads: shared,
+                  viewedIdlePolicy,
+                  runtime,
+                  exposedRuntime,
+                  eventSubscribers,
+                  preparingCompactions,
+                  readyCompactions,
+                  requestEventPermit: yield* Semaphore.make(1),
+                  scope: forkedScope,
+                  openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
+                  requestIdleRelease,
+                  superseded,
+                  busyTurns: new Set(),
+                  idleFiber: null,
+                  pinnedSinceMs: null,
+                  idleThreadUnloads: new Map(),
+                  internetAddressByThread: new Map(),
+                  backgroundTaskRuns: makeBackgroundTaskRuns(),
+                  openScopes: new Set(),
+                };
+                // Publish the entry and its generation in one step, so an interruption cannot leave a
+                // live replacement whose release still looks stale.
+                yield* Ref.update(sessions, (current) => {
+                  const updated = new Map(current);
+                  updated.set(key, newEntry);
+                  latestOpenGeneration.set(key, newEntry.openGeneration);
+                  publishedEntry = newEntry;
+                  return updated;
+                }).pipe(Effect.andThen(dropReservation), Effect.uninterruptible);
+                return { entry: newEntry, sessionClosed };
+              }).pipe(
+                Effect.onError(() => cleanupUnpublishedOpen),
+                Effect.ensuring(dropReservation),
+              );
+              const runtime = entry.runtime;
+              const exposedRuntime = entry.exposedRuntime;
               // Deletion plans and commits under this lock: it either sees this attachment and
               // detaches it, or committed first and this open must not outlive the thread.
               const attachedSession = yield* withActivityError(

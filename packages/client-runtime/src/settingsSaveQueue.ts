@@ -85,13 +85,34 @@ export function createSettingsSaveQueue(
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-function writeWasDropped(value: unknown, before: unknown, saved: unknown): boolean {
-  if (value === null) return before != null && Equal.equals(saved, before);
+function writeWasDropped(
+  value: unknown,
+  before: unknown,
+  saved: unknown,
+  currentKey?: string,
+  parentKey?: string,
+  storesNull = false,
+): boolean {
+  if (value === null) {
+    return (storesNull ? saved !== null : before != null) && Equal.equals(saved, before);
+  }
   if (isPlainObject(value) && !Array.isArray(before) && !Array.isArray(saved)) {
+    const entries = Object.entries(value);
+    if (parentKey === "delegateRoles" && entries.length === 0) {
+      return before === undefined && saved === undefined;
+    }
     const field = (source: unknown, key: string) =>
-      isPlainObject(source) ? source[key] : undefined;
-    return Object.entries(value).some(([key, next]) =>
-      writeWasDropped(next, field(before, key), field(saved, key)),
+      isPlainObject(source) && Object.hasOwn(source, key) ? source[key] : undefined;
+    const childStoresNull = storesNull || parentKey === "projectSettingsOverrides";
+    return entries.some(([key, next]) =>
+      writeWasDropped(
+        next,
+        field(before, key),
+        field(saved, key),
+        key,
+        currentKey,
+        childStoresNull,
+      ),
     );
   }
   const unchanged =
@@ -138,10 +159,38 @@ export function droppedSettingKeys(
         ? [key]
         : [];
     }
+    if (key === "delegateRoles" && write.patch.delegateRoles !== undefined) {
+      // Servers normalize built-in defaults (e.g. pruning enabled: true), so compare against
+      // the normalized result rather than raw patch fields.
+      const before = write.previous.delegateRoles;
+      const expectedRoles = applyServerSettingsPatch(write.previous, {
+        delegateRoles: write.patch.delegateRoles,
+      }).delegateRoles;
+      const after = saved.delegateRoles;
+      const roleField = (source: ServerSettings["delegateRoles"], roleId: string) =>
+        Object.hasOwn(source, roleId) ? source[roleId] : undefined;
+      const dropped = Object.keys(write.patch.delegateRoles).some((roleId) => {
+        const beforeRole = roleField(before, roleId);
+        const expectedRole = roleField(expectedRoles, roleId);
+        const afterRole = roleField(after, roleId);
+        if (Equal.equals(expectedRole, beforeRole)) return false;
+        if (Equal.equals(afterRole, beforeRole)) return true;
+        if (!isPlainObject(expectedRole) || !isPlainObject(afterRole)) return false;
+        const fields = ["enabled", "description", "prompt", "modelSelection"] as const;
+        return fields.some((field) => {
+          const beforeVal = beforeRole?.[field];
+          const expectedVal = expectedRole[field];
+          const afterVal = afterRole[field];
+          return !Equal.equals(expectedVal, beforeVal) && Equal.equals(afterVal, beforeVal);
+        });
+      });
+      return dropped ? [key] : [];
+    }
     return writeWasDropped(
       value,
       write.previous[key as keyof ServerSettings],
       saved[key as keyof ServerSettings],
+      key,
     )
       ? [key]
       : [];

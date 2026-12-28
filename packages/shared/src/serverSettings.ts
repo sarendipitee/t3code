@@ -1,6 +1,12 @@
 import type { McpServerName, McpServerProjectOverride } from "@t3tools/contracts/agentTools";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
+  BUILTIN_DELEGATE_ROLES,
+  type DelegateRoleConfig,
+  type DelegateRolesSettings,
+  type DelegateRolesSettingsPatch,
+} from "@t3tools/contracts/delegateRole";
+import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
@@ -262,6 +268,66 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
+const BUILTIN_DELEGATE_ROLE_IDS = new Set<string>(BUILTIN_DELEGATE_ROLES.map((role) => role.id));
+
+function mergeDelegateRolesSettings(
+  current: DelegateRolesSettings,
+  patch: DelegateRolesSettingsPatch,
+): DelegateRolesSettings {
+  const next = new Map<string, DelegateRoleConfig>(Object.entries(current));
+  for (const [role, entry] of Object.entries(patch)) {
+    if (entry === undefined) continue;
+    if (entry === null) {
+      next.delete(role);
+      continue;
+    }
+    const isBuiltin = BUILTIN_DELEGATE_ROLE_IDS.has(role);
+    const existing = next.get(role);
+    const merged: {
+      enabled?: boolean;
+      description?: string | null;
+      prompt?: string | null;
+      modelSelection?: ModelSelection | null;
+    } = existing ? { ...existing } : {};
+
+    if (entry.enabled !== undefined) {
+      if (isBuiltin && entry.enabled === true) {
+        delete merged.enabled;
+      } else {
+        merged.enabled = entry.enabled;
+      }
+    }
+    if (entry.description !== undefined) {
+      if (entry.description === null || (!isBuiltin && entry.description.trim() === "")) {
+        delete merged.description;
+      } else {
+        merged.description = entry.description;
+      }
+    }
+    if (entry.prompt !== undefined) {
+      if (entry.prompt === null || entry.prompt.trim() === "") {
+        delete merged.prompt;
+      } else {
+        merged.prompt = entry.prompt;
+      }
+    }
+    if (entry.modelSelection !== undefined) {
+      if (entry.modelSelection === null) {
+        delete merged.modelSelection;
+      } else {
+        merged.modelSelection = entry.modelSelection;
+      }
+    }
+
+    if (isBuiltin && Object.keys(merged).length === 0) {
+      next.delete(role);
+    } else {
+      next.set(role, merged);
+    }
+  }
+  return Object.fromEntries(next);
+}
+
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.
 const byHost = (tokens: unknown) =>
   Object.fromEntries(
@@ -460,6 +526,7 @@ export function applyServerSettingsPatch(
     revokeCodexMcpToolApprovals,
     setAgentMcpServerOff,
     setMcpServerEager,
+    delegateRoles: delegateRolesPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -683,6 +750,9 @@ export function applyServerSettingsPatch(
     ...(patch.defaultModelSelection !== undefined
       ? { defaultModelSelection: patch.defaultModelSelection }
       : {}),
+    ...(patch.defaultDelegateModelSelection !== undefined
+      ? { defaultDelegateModelSelection: patch.defaultDelegateModelSelection }
+      : {}),
     ...(patch.fallbackModelSelection !== undefined
       ? { fallbackModelSelection: patch.fallbackModelSelection }
       : {}),
@@ -741,6 +811,11 @@ export function applyServerSettingsPatch(
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
+    ...(delegateRolesPatch !== undefined
+      ? {
+          delegateRoles: mergeDelegateRolesSettings(current.delegateRoles, delegateRolesPatch),
+        }
+      : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),

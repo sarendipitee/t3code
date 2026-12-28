@@ -2857,3 +2857,55 @@ it.effect(
       ),
     ),
 );
+
+it("clears global and project delegation model selections when deleting a custom provider instance", () => {
+  const customId = ProviderInstanceId.make("codex-team");
+  const keepId = ProviderInstanceId.make("claudeAgent");
+  const projectId = ProjectId.make("project-1");
+  const customSelection = createModelSelection(customId, "gpt-5.4");
+  const keepSelection = createModelSelection(keepId, "claude-opus-4-6");
+
+  const next = ServerSettingsModule.applyProviderInstanceMutation(
+    {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [customId]: {
+          driver: ProviderDriverKind.make("codex"),
+          config: {},
+        },
+      },
+      defaultDelegateModelSelection: customSelection,
+      delegateRoles: {
+        reviewer: { modelSelection: customSelection },
+        explorer: { modelSelection: customSelection, prompt: "Focus on tests." },
+        security: { modelSelection: customSelection, description: "audit auth" },
+        implementer: { modelSelection: keepSelection },
+      },
+      projectSettingsOverrides: {
+        [projectId]: {
+          defaultDelegateModelSelection: customSelection,
+          delegateRoles: {
+            reviewer: { modelSelection: customSelection },
+            security: { modelSelection: customSelection, prompt: "Strict audit." },
+            qa: { modelSelection: customSelection },
+            implementer: { modelSelection: keepSelection },
+          },
+        },
+      },
+    },
+    { operation: "remove", instanceId: customId },
+  );
+
+  assert.isNull(next.defaultDelegateModelSelection);
+  assert.deepEqual(next.delegateRoles, {
+    explorer: { prompt: "Focus on tests." },
+    security: { description: "audit auth" },
+    implementer: { modelSelection: keepSelection },
+  });
+  assert.isUndefined(next.projectSettingsOverrides[projectId]?.defaultDelegateModelSelection);
+  assert.deepEqual(next.projectSettingsOverrides[projectId]?.delegateRoles, {
+    security: { prompt: "Strict audit." },
+    qa: {},
+    implementer: { modelSelection: keepSelection },
+  });
+});

@@ -52,6 +52,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
+import { isBuiltinDelegateRole } from "@t3tools/shared/delegateRoles";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -290,6 +291,31 @@ export function applyProviderInstanceMutation(
     for (const key of PROJECT_MODEL_SELECTION_KEYS) {
       if (names(next[key])) delete next[key];
     }
+    if (next.delegateRoles !== undefined) {
+      let changed = false;
+      const nextRoles = { ...next.delegateRoles };
+      for (const [roleId, roleEntry] of Object.entries(next.delegateRoles)) {
+        if (roleEntry && names(roleEntry.modelSelection)) {
+          changed = true;
+          const { modelSelection: _removed, ...rest } = roleEntry;
+          if (
+            Object.keys(rest).length === 0 &&
+            (isBuiltinDelegateRole(roleId) || Object.hasOwn(settings.delegateRoles, roleId))
+          ) {
+            delete nextRoles[roleId];
+          } else {
+            nextRoles[roleId] = rest;
+          }
+        }
+      }
+      if (changed) {
+        if (Object.keys(nextRoles).length === 0) {
+          delete next.delegateRoles;
+        } else {
+          next.delegateRoles = nextRoles;
+        }
+      }
+    }
     projectSettingsOverrides[ProjectId.make(projectId)] = next;
   }
   const { [mutation.instanceId]: _preferences, ...providerModelPreferences } =
@@ -297,9 +323,23 @@ export function applyProviderInstanceMutation(
   const cleared = Object.fromEntries(
     NULLABLE_MODEL_SELECTION_KEYS.flatMap((key) => (names(settings[key]) ? [[key, null]] : [])),
   );
+  let delegateRolesChanged = false;
+  const delegateRoles = { ...settings.delegateRoles };
+  for (const [roleId, roleEntry] of Object.entries(settings.delegateRoles)) {
+    if (roleEntry && names(roleEntry.modelSelection)) {
+      delegateRolesChanged = true;
+      const { modelSelection: _removed, ...rest } = roleEntry;
+      if (Object.keys(rest).length === 0 && isBuiltinDelegateRole(roleId)) {
+        delete delegateRoles[roleId];
+      } else {
+        delegateRoles[roleId] = rest;
+      }
+    }
+  }
   return {
     ...settings,
     ...cleared,
+    ...(delegateRolesChanged ? { delegateRoles } : {}),
     providerInstances,
     projectSettingsOverrides,
     favorites:
@@ -314,6 +354,7 @@ export function applyProviderInstanceMutation(
 
 const NULLABLE_MODEL_SELECTION_KEYS = [
   "defaultModelSelection",
+  "defaultDelegateModelSelection",
   "fallbackModelSelection",
   "sourceControlWriterModelSelection",
   "reviewGuideModelSelection",
@@ -322,6 +363,7 @@ const NULLABLE_MODEL_SELECTION_KEYS = [
 
 const PROJECT_MODEL_SELECTION_KEYS = [
   "defaultModelSelection",
+  "defaultDelegateModelSelection",
   "textGenerationModelSelection",
   "sourceControlWriterModelSelection",
   "reviewGuideModelSelection",

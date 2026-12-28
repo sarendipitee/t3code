@@ -6,8 +6,14 @@ import type {
   McpServers,
 } from "@t3tools/contracts/agentTools";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type {
+  DelegateRoleConfig,
+  DelegateRolesSettings,
+  DelegateRolesSettingsPatch,
+} from "@t3tools/contracts/delegateRole";
 import type { ThreadEnvMode } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   resolveProjectProviderInstanceEnabled,
@@ -44,6 +50,20 @@ const EMPTY_OVERRIDES: ProjectSettingsOverrides = {};
 const ENVIRONMENT_SOURCES: ProjectSettingSources = Object.fromEntries(
   PROJECT_SCOPED_SERVER_SETTING_KEYS.map((key) => [key, "environment"]),
 ) as Record<ProjectScopedServerSettingKey, ProjectSettingSource>;
+
+/** Whether a delegation target is configured globally or for this project, including per-role entries. */
+export function hasConfiguredDelegateModelSelection(
+  settings: ServerSettings,
+  projectId: ProjectId | null,
+): boolean {
+  const resolved =
+    projectId === null ? settings : resolveProjectSettings(settings, projectId).settings;
+  if (resolved.defaultDelegateModelSelection !== null) return true;
+  return Object.values(resolved.delegateRoles).some(
+    (role) =>
+      role.enabled !== false && role.modelSelection !== undefined && role.modelSelection !== null,
+  );
+}
 
 export function hasProjectSettingsOverrides(
   settings: Pick<ServerSettings, "projectSettingsOverrides">,
@@ -162,11 +182,21 @@ function resolveProjectOverrides(
       sources[key] = "project";
       continue;
     }
+    if (key === "delegateRoles") {
+      effective[key] = mergeProjectDelegateRoles(
+        settings.delegateRoles,
+        overrides.delegateRoles,
+        (instanceId) => resolveProjectProviderInstanceEnabled(settings, projectId, instanceId),
+      );
+      sources[key] = "project";
+      continue;
+    }
     if (
       (key === "textGenerationModelSelection" ||
         key === "sourceControlWriterModelSelection" ||
         key === "reviewGuideModelSelection" ||
-        key === "defaultModelSelection") &&
+        key === "defaultModelSelection" ||
+        key === "defaultDelegateModelSelection") &&
       value !== undefined &&
       value !== null &&
       !(
@@ -228,6 +258,40 @@ function mergeProjectMcpServers(
     if (inherited !== undefined) merged[name] = { ...inherited, enabled: entry.enabled };
   }
   return merged as McpServers;
+}
+
+function mergeProjectDelegateRoles(
+  environment: DelegateRolesSettings,
+  project: DelegateRolesSettingsPatch | undefined,
+  isProviderInstanceEnabled: (instanceId: ProviderInstanceId) => boolean,
+): DelegateRolesSettings {
+  if (project === undefined) return { ...environment };
+  const merged = new Map<string, DelegateRoleConfig>(Object.entries(environment));
+  for (const [role, override] of Object.entries(project)) {
+    if (override === null) {
+      merged.delete(role);
+    } else if (override !== undefined) {
+      const existing = merged.get(role);
+      const next: {
+        enabled?: boolean;
+        description?: string | null;
+        prompt?: string | null;
+        modelSelection?: ModelSelection | null;
+      } = existing ? { ...existing } : {};
+      if (override.enabled !== undefined) next.enabled = override.enabled;
+      if (override.description !== undefined) next.description = override.description;
+      if (override.prompt !== undefined) next.prompt = override.prompt;
+      if (
+        override.modelSelection !== undefined &&
+        (override.modelSelection === null ||
+          isProviderInstanceEnabled(override.modelSelection.instanceId))
+      ) {
+        next.modelSelection = override.modelSelection;
+      }
+      merged.set(role, next);
+    }
+  }
+  return Object.fromEntries(merged);
 }
 
 /**

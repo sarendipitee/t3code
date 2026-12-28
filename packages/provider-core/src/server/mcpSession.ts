@@ -1,5 +1,6 @@
 import type { ResolvedMcpServer, ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DelegateRoleDescriptor } from "@t3tools/contracts/delegateRole";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
@@ -69,6 +70,10 @@ export interface McpProviderSessionConfig {
   readonly authorizationHeader: string;
   /** Omit preview_* instructions when the user withholds agent browser access. */
   readonly browserToolsAvailable: boolean;
+  /** True when this environment or project configured a delegation target; route subagents by role. */
+  readonly configuredDelegationTarget?: boolean;
+  /** Enabled delegation roles (built-in minus disabled, plus custom); absent means all built-ins. */
+  readonly delegateRoles?: ReadonlyArray<DelegateRoleDescriptor>;
   readonly capabilities?: ReadonlySet<string>;
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task, or a pull request watch the current goal asked for, will wake this thread. */

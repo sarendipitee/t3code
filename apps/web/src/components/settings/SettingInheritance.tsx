@@ -76,13 +76,19 @@ function formatValue(
         ? resolve(msg("Never"))
         : key === "defaultModelSelection"
           ? resolve(msg("Automatic"))
-          : key === "sourceControlWriterModelSelection"
-            ? resolve(msg("Text generation model"))
-            : key === "reviewGuideModelSelection"
-              ? resolve(msg("Source control writer model"))
-              : key === "defaultThreadEnvMode" || key === "worktreeSubmodules"
-                ? resolve(msg("Inherit"))
-                : resolve(msg("Not set"));
+          : key === "defaultDelegateModelSelection"
+            ? resolve(
+                msg({
+                  context: "inherit from parent thread",
+                })`Inherit from parent thread`,
+              )
+            : key === "sourceControlWriterModelSelection"
+              ? resolve(msg("Text generation model"))
+              : key === "reviewGuideModelSelection"
+                ? resolve(msg("Source control writer model"))
+                : key === "defaultThreadEnvMode" || key === "worktreeSubmodules"
+                  ? resolve(msg("Inherit"))
+                  : resolve(msg("Not set"));
   }
   if (typeof value === "boolean") {
     return value
@@ -132,6 +138,11 @@ function formatValue(
     );
   }
   if (typeof value === "object") {
+    if (key === "delegateRoles") {
+      return Object.keys(value).length === 0
+        ? resolve(msg({ context: "built-in default value" })`Default`)
+        : resolve(msg({ context: "setting value" })`Custom`);
+    }
     if (key === "backgroundActivity" && "profile" in value && typeof value.profile === "string") {
       const label = BACKGROUND_ACTIVITY_PROFILE_LABELS[value.profile];
       return label ? resolve(label) : value.profile;

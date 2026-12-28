@@ -33,6 +33,7 @@ import {
 import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -40,6 +41,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -47,10 +49,17 @@ import * as Tool from "effect/ai/Tool";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentProjection";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import {
+  isDelegateRoleDisabled,
+  listAllDelegateRoles,
+  resolveDelegateRolePrompt,
+} from "@t3tools/shared/delegateRoles";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { projectsWithRepository } from "@t3tools/shared/repositoryProjects";
 
 import * as ToolFailures from "../mcp/ToolFailures.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { firstLineTitle } from "../mcp/firstLineTitle.ts";
 import { assertSameLink } from "../mcp/linkOrigin.ts";
 import { assertTargetWithinLimits, MAX_WAIT_TIMEOUT_MS, unavailable } from "../mcp/threadAccess.ts";
 import { type ProjectListRow, ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
@@ -72,6 +81,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import { holdsClaim } from "../orchestration-v2/captain.ts";
 import * as CaptainClaims from "./CaptainClaims.ts";
@@ -234,6 +244,89 @@ const make = Effect.gen(function* () {
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const random = yield* SecureRandom.SecureRandom;
   const captainClaims = yield* CaptainClaims.CaptainClaims;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const MAX_REMOTE_LAUNCH_MESSAGE_LENGTH = 120_000;
+  const MAX_PENDING_LAUNCHES = 256;
+  const PENDING_LAUNCH_TTL_MS = 15 * 60 * 1000;
+  // A launch whose reply was lost has no local receipt yet. Its resolved launch
+  // config stays here until a retry records it, so recovery never depends on
+  // rereading current settings or re-validating a role disabled after launch.
+  const pendingLaunches = yield* Ref.make(
+    new Map<
+      CommandId,
+      {
+        readonly task: string;
+        readonly title: string;
+        readonly recordedTitle: string | undefined;
+        readonly mayHaveReachedPeer: boolean;
+        readonly createdAtMs: number;
+      }
+    >(),
+  );
+  const recordPendingLaunch = (
+    id: CommandId,
+    entry: {
+      readonly task: string;
+      readonly title: string;
+      readonly recordedTitle: string | undefined;
+    },
+  ) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((nowMs) =>
+        Ref.update(pendingLaunches, (entries) => {
+          const next = new Map<
+            CommandId,
+            {
+              readonly task: string;
+              readonly title: string;
+              readonly recordedTitle: string | undefined;
+              readonly mayHaveReachedPeer: boolean;
+              readonly createdAtMs: number;
+            }
+          >();
+          for (const [key, value] of entries) {
+            if (nowMs - value.createdAtMs < PENDING_LAUNCH_TTL_MS) {
+              next.set(key, value);
+            }
+          }
+          next.delete(id);
+          while (next.size >= MAX_PENDING_LAUNCHES) {
+            const oldest = next.keys().next().value;
+            if (oldest === undefined) break;
+            next.delete(oldest);
+          }
+          next.set(id, { ...entry, mayHaveReachedPeer: false, createdAtMs: nowMs });
+          return next;
+        }),
+      ),
+    );
+  const clearPendingLaunch = (id: CommandId) =>
+    Ref.update(pendingLaunches, (entries) => {
+      if (!entries.has(id)) return entries;
+      const next = new Map(entries);
+      next.delete(id);
+      return next;
+    });
+  const markPendingLaunchMayHaveReachedPeer = (id: CommandId) =>
+    Ref.update(pendingLaunches, (entries) => {
+      const existing = entries.get(id);
+      if (existing === undefined || existing.mayHaveReachedPeer) return entries;
+      const next = new Map(entries);
+      next.set(id, { ...existing, mayHaveReachedPeer: true });
+      return next;
+    });
+  const clearPendingLaunchIfNeverSent = (id: CommandId) =>
+    Ref.update(pendingLaunches, (entries) => {
+      const existing = entries.get(id);
+      if (existing === undefined || existing.mayHaveReachedPeer) return entries;
+      const next = new Map(entries);
+      next.delete(id);
+      return next;
+    });
+  const launchDefinitelyNotSent = (error: OrchestratorMcpFailure): boolean =>
+    error.code !== "orchestration_error" ||
+    error.message.includes("did not run there") ||
+    error.message.includes("Linked environments turned off");
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
@@ -432,19 +525,83 @@ const make = Effect.gen(function* () {
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.
+      const hasCallerRetryKey = input.clientRequestId !== undefined;
       const key = input.clientRequestId ?? (yield* random.uuidV4());
-      const task = taskPrompt(input);
-      const title = input.title ?? parent.thread.title;
       const commandId = CommandId.make(
         `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
       );
-      if (input.clientRequestId !== undefined) {
+      const isRetryOfAcceptedDelegation = yield* threads.hasReceipt(commandId);
+      const pendingLaunch = hasCallerRetryKey
+        ? yield* Ref.get(pendingLaunches).pipe(Effect.map((entries) => entries.get(commandId)))
+        : undefined;
+      let task: string;
+      let title: string;
+      let recordedTitle: string | undefined;
+      if (pendingLaunch !== undefined) {
+        task = pendingLaunch.task;
+        title = pendingLaunch.title;
+        recordedTitle = pendingLaunch.recordedTitle;
+      } else if (isRetryOfAcceptedDelegation) {
+        task = taskPrompt(input, undefined);
+        recordedTitle = firstLineTitle(input.title);
+        title = recordedTitle ?? parent.thread.title;
+      } else {
+        // The peer runs the task elsewhere, but role checks and prompt resolve from the LOCAL parent project.
+        const { roleDisabled, roleUnknown, rolePrefix } = yield* serverSettings.getSettings.pipe(
+          Effect.map((settings) => {
+            const resolved = resolveProjectSettings(settings, parent.thread.projectId).settings;
+            return {
+              roleDisabled: isDelegateRoleDisabled(resolved, input.role),
+              roleUnknown:
+                input.role !== undefined &&
+                !listAllDelegateRoles(resolved).some((role) => role.id === input.role),
+              rolePrefix: resolveDelegateRolePrompt(settings, parent.thread.projectId, input.role),
+            };
+          }),
+          Effect.tapError((cause) =>
+            Effect.logWarning("remote-delegation.settings-read-failed", { cause }),
+          ),
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unable to read server settings.",
+              }),
+          ),
+        );
+        if (roleDisabled) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Delegation role "${input.role}" is disabled.`,
+          });
+        }
+        if (roleUnknown) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Delegation role "${input.role}" is not configured.`,
+          });
+        }
+        task = taskPrompt(input, rolePrefix);
+        if (task.length > MAX_REMOTE_LAUNCH_MESSAGE_LENGTH) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Combined task and role prompt (${task.length} characters) exceeds the ${MAX_REMOTE_LAUNCH_MESSAGE_LENGTH}-character limit. Shorten the task or role prompt.`,
+          });
+        }
+        recordedTitle =
+          firstLineTitle(input.title) ?? (rolePrefix ? firstLineTitle(input.task) : undefined);
+        title = recordedTitle ?? parent.thread.title;
+      }
+      if (hasCallerRetryKey) {
         // Checked before the launch: another environment has not seen this key and would start the task.
         const { task: accepted } = yield* readTask(
           scope.thread.threadId,
           IdAllocator.derive.delegatedTaskNode({ commandId }),
         ).pipe(Effect.mapError(() => unavailable()));
         if (accepted !== undefined && accepted.prompt !== task) return yield* taskReplayConflict();
+      }
+      if (hasCallerRetryKey && !isRetryOfAcceptedDelegation && pendingLaunch === undefined) {
+        yield* recordPendingLaunch(commandId, { task, title, recordedTitle });
       }
       const launched = yield* forwarding
         .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, {
@@ -481,7 +638,14 @@ const make = Effect.gen(function* () {
                   'This linked environment does not yet support isolation "worktree" on delegate_task. Update the peer, omit isolation, or use t3_thread_launch with environmentId and an explicit workspaceStrategy.baseRef.',
               }),
           ),
+          Effect.tapError((error) =>
+            launchDefinitelyNotSent(error)
+              ? clearPendingLaunchIfNeverSent(commandId)
+              : markPendingLaunchMayHaveReachedPeer(commandId),
+          ),
+          Effect.onInterrupt(() => markPendingLaunchMayHaveReachedPeer(commandId)),
         );
+      yield* markPendingLaunchMayHaveReachedPeer(commandId);
       const link = yield* links.get(target.environmentId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
@@ -501,7 +665,8 @@ const make = Effect.gen(function* () {
           parentRunId: parentRun.id,
           parentNodeId,
           task,
-          ...(input.title === undefined ? {} : { title: input.title }),
+          ...(recordedTitle === undefined ? {} : { title: recordedTitle }),
+          ...(input.role === undefined ? {} : { role: input.role }),
           // The driver runs there; this side only labels the task with it.
           driver: ProviderDriverKind.make("remote"),
           modelSelection: launched.modelSelection,
@@ -552,6 +717,7 @@ const make = Effect.gen(function* () {
           message: "The delegated task was not recorded.",
         });
       }
+      yield* clearPendingLaunch(commandId);
       yield* followOne(scope.thread.threadId, taskId).pipe(Effect.forkIn(followers));
       return { taskId };
     },
@@ -673,6 +839,7 @@ const make = Effect.gen(function* () {
           parentNodeId: parentRun.rootNodeId,
           task: request.message,
           ...(known.title === null ? {} : { title: known.title }),
+          ...("role" in known && known.role !== undefined ? { role: known.role } : {}),
           driver: known.driver,
           modelSelection: { instanceId: known.providerInstanceId, model: known.model },
           remoteChild: {

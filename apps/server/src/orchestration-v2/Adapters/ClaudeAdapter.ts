@@ -1,5 +1,6 @@
 import { LISTENER_OWNER_ENV, listenerOwner } from "@t3tools/provider-core/server/listenerOwner";
 import * as Layer from "effect/Layer";
+import type { DelegateRoleDescriptor } from "@t3tools/contracts/delegateRole";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,
@@ -3215,6 +3216,8 @@ export function makeClaudeQueryOptions(input: {
   readonly captain?: boolean;
   /** `hasClaudeManagedMcpConfig`: it already keeps other servers out and forbids the strict flag. */
   readonly managedMcpConfig?: boolean;
+  readonly configuredDelegationTarget?: boolean;
+  readonly delegateRoles?: ReadonlyArray<DelegateRoleDescriptor>;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -3404,9 +3407,11 @@ export function makeClaudeQueryOptions(input: {
           (input.captain ? "" : CLAUDE_BACKGROUND_MOVE_INSTRUCTIONS) +
           (input.captain || input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
-            : t3CodeOrchestrationInstructions({
-                widgetRouting: input.homeWidgetsAvailable === true,
-              }) +
+            : t3CodeOrchestrationInstructions(
+                input.configuredDelegationTarget,
+                input.delegateRoles,
+                { widgetRouting: input.homeWidgetsAvailable === true },
+              ) +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
               (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
@@ -18118,6 +18123,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,
             ),
+            ...(mcpSession?.configuredDelegationTarget === undefined
+              ? {}
+              : { configuredDelegationTarget: mcpSession.configuredDelegationTarget }),
+            ...(mcpSession?.delegateRoles === undefined
+              ? {}
+              : { delegateRoles: mcpSession.delegateRoles }),
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}

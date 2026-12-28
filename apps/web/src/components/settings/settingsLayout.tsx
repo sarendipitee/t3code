@@ -493,8 +493,13 @@ export function SettingsRow({
         environments={context.connectedEnvironments}
         keys={settingKeys}
         field={settingField}
-        // Actions save together with their shortcuts, on their own page.
-        canApplyToAll={writable && !settingKeys.includes("defaultProjectScripts")}
+        // Actions save together with their shortcuts, on their own page; delegate roles are edited
+        // per-role as a merge patch rather than replaced whole.
+        canApplyToAll={
+          writable &&
+          !settingKeys.includes("defaultProjectScripts") &&
+          !settingKeys.includes("delegateRoles")
+        }
         overridingProjects={overridingProjects}
         {...(canWriteSettings
           ? {

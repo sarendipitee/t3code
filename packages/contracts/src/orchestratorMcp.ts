@@ -52,6 +52,7 @@ import {
   type OrchestrationV2ThreadHandoff,
   isProviderNativeSubagentThread,
 } from "./orchestrationV2.ts";
+import { DelegateRoleId, type BuiltinDelegateRole } from "./delegateRole.ts";
 import {
   ProviderOptionSelection,
   ProviderOptionSelections,
@@ -168,15 +169,10 @@ export const OrchestratorMcpInteractionMode = Schema.Union([
 ]);
 export type OrchestratorMcpInteractionMode = typeof OrchestratorMcpInteractionMode.Type;
 
-export const OrchestratorMcpTaskRole = Schema.Literals([
-  "implementation",
-  "research",
-  "review",
-  "design",
-  "test",
-  "general",
-]);
-export type OrchestratorMcpTaskRole = typeof OrchestratorMcpTaskRole.Type;
+export type { BuiltinDelegateRole };
+
+export const OrchestratorMcpTaskRole = DelegateRoleId;
+export type OrchestratorMcpTaskRole = DelegateRoleId;
 
 export const OrchestratorMcpDelegatedTaskStatus = Schema.Literals([
   "queued",
@@ -205,7 +201,9 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
-  title: Schema.optional(OrchestratorMcpTitle),
+  title: Schema.optional(OrchestratorMcpTitle).annotate({
+    description: "Short task title shown in the thread view and subagent list.",
+  }),
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({

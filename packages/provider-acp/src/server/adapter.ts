@@ -12502,6 +12502,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             hasBrowserTools: mcpSession?.capabilities?.has("preview") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
+            configuredDelegationTarget: mcpSession?.configuredDelegationTarget,
+            delegateRoles: mcpSession?.delegateRoles,
           } satisfies T3AcpInstructionState;
           const rewrittenUserText =
             flavor.rewriteUserText === undefined

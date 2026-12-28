@@ -26,7 +26,10 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
-import type { OrchestratorMcpThreadReadInput } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpFailure,
+  type OrchestratorMcpThreadReadInput,
+} from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -66,6 +69,7 @@ import {
   launchedMessage,
   liveThreadShell,
 } from "../mcp/McpToolAccess.testkit.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -963,6 +967,8 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  /** Laptop-only test hook: when true, a launch's reply is lost after the peer accepts it. */
+  lostLaunchReply?: Ref.Ref<boolean>,
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -1010,6 +1016,35 @@ const makeLaptop = (
         remoteUrl: "git@github.com:acme/app.git",
       },
     };
+    const layerForwarding = Layer.effect(
+      PeerForwarding.PeerForwarding,
+      Effect.gen(function* () {
+        const forwarding = yield* PeerForwarding.PeerForwarding;
+        return PeerForwarding.PeerForwarding.of({
+          ...forwarding,
+          call: ((scope, tool, environmentId, params) =>
+            forwarding.call(scope, tool, environmentId, params).pipe(
+              Effect.tap(() =>
+                lostLaunchReply !== undefined &&
+                tool.name === ProjectToolkit.tools.t3_thread_launch.name
+                  ? Ref.getAndSet(lostLaunchReply, false).pipe(
+                      Effect.flatMap((lost) =>
+                        lost
+                          ? Effect.fail(
+                              new OrchestratorMcpFailure({
+                                code: "orchestration_error",
+                                message: "Lost launch reply.",
+                              }),
+                            )
+                          : Effect.void,
+                      ),
+                    )
+                  : Effect.void,
+              ),
+            )) as typeof forwarding.call,
+        });
+      }),
+    ).pipe(Layer.provide(PeerForwarding.layer));
     const layerHere = Layer.merge(
       McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerThreadToolkit,
@@ -1030,7 +1065,7 @@ const makeLaptop = (
               }),
             ),
           ),
-          Layer.provideMerge(PeerForwarding.layer),
+          Layer.provideMerge(layerForwarding),
           Layer.provide(
             Layer.effect(
               ProjectService.ProjectService,
@@ -1073,6 +1108,7 @@ const makeLaptop = (
     const server = Context.get(here, McpServer.McpServer);
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
+      settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
@@ -1305,6 +1341,7 @@ const setupDelegation = (options?: {
   readonly parentModelSelection?: ModelSelection;
   readonly startRemote?: boolean;
   readonly box?: BoxOptions;
+  readonly lostLaunchReply?: Ref.Ref<boolean>;
 }) =>
   Effect.gen(function* () {
     const thread = yield* makeBoxThread;
@@ -1313,7 +1350,7 @@ const setupDelegation = (options?: {
       ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
     >([]);
     const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-    const a = yield* makeLaptop(database, offers);
+    const a = yield* makeLaptop(database, offers, undefined, undefined, options?.lostLaunchReply);
     if (options?.startRemote) yield* a.remote.start();
     yield* linkTo(a.links, b, options?.access ?? "full-access");
     yield* seedParent(a, options?.parentModelSelection);
@@ -1464,6 +1501,348 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  {
+    name: "custom prompt",
+    prompt: "Review on the laptop's terms.",
+    expected: "Review on the laptop's terms.\n\nRun the full suite on the box.",
+  },
+  {
+    name: "blank prompt",
+    prompt: "   ",
+    expected: "Run the full suite on the box.",
+  },
+] as const)(
+  "resolves the peer's message from the LOCAL parent project's prompts: %s",
+  ({ name, prompt, expected }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { thread, a } = yield* setupDelegation();
+        yield* a.settings.updateSettings({
+          delegateRoles: { review: { prompt: "Use the environment-wide rules." } },
+          projectSettingsOverrides: {
+            [ProjectId.make("project:laptop")]: { delegateRoles: { review: { prompt } } },
+          },
+        });
+
+        const result = yield* a.call("delegate_task", {
+          task: "Run the full suite on the box.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: `local-prompt-${name.replace(" ", "-")}`,
+        });
+        expect(result.isError, JSON.stringify(result.content)).toBe(false);
+        expect(yield* Ref.get(thread.message)).toBe(expected);
+        const { subagents } = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"]);
+        const recorded = subagents.at(-1);
+        expect(recorded?.role).toBe("review");
+        expect(recorded?.title).toBe(
+          name === "custom prompt" ? "Run the full suite on the box." : null,
+        );
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "recovers a lost remote-launch reply with a disabled role and rejects new disabled roles",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const lostLaunchReply = yield* Ref.make(true);
+        const { thread, a } = yield* setupDelegation({ lostLaunchReply });
+        yield* a.settings.updateSettings({ delegateRoles: { review: {} } });
+
+        const accepted = yield* a.call("delegate_task", {
+          task: "Run the full suite on the box.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-retry-role",
+        });
+        // The peer accepted the launch, but its reply never reached this side: no local receipt.
+        expect(accepted.isError).toBe(true);
+        expect(yield* Ref.get(thread.launched)).not.toBeNull();
+
+        yield* a.settings.updateSettings({ delegateRoles: { review: { enabled: false } } });
+
+        const retry = yield* a.call("delegate_task", {
+          task: "Run the full suite on the box.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-retry-role",
+        });
+        expect(retry.isError, JSON.stringify(retry.content)).toBe(false);
+        const retryTaskId = (retry.structuredContent as { taskId: NodeId }).taskId;
+        expect(retryTaskId).toBeDefined();
+
+        const result = yield* a.call("delegate_task", {
+          task: "Run the full suite on the box.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-disabled-role",
+        });
+        expect(result.isError).toBe(true);
+        const firstBlock = result.content[0];
+        expect(firstBlock?.type === "text" ? firstBlock.text : "").toContain(
+          'Delegation role \\"review\\" is disabled.',
+        );
+
+        const unknown = yield* a.call("delegate_task", {
+          task: "Run the full suite on the box.",
+          role: "typo-role",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-unknown-role",
+        });
+        expect(unknown.isError).toBe(true);
+        const unknownBlock = unknown.content[0];
+        expect(unknownBlock?.type === "text" ? unknownBlock.text : "").toContain(
+          'Delegation role \\"typo-role\\" is not configured.',
+        );
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "retains pending launch recovery across launch interrupt and post-send dispatch failure after role disable",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { thread, b, a } = yield* setupDelegation();
+        yield* a.settings.updateSettings({
+          delegateRoles: { review: { prompt: "Check edge cases." } },
+        });
+
+        // (a) Interrupted while forwarding.call is in flight after peer accepted launch.
+        const reachedPeer = yield* Deferred.make<void>();
+        const releasePeer = yield* Deferred.make<void>();
+        yield* Ref.set(
+          thread.afterLaunch,
+          Deferred.succeed(reachedPeer, undefined).pipe(
+            Effect.andThen(Deferred.await(releasePeer)),
+          ),
+        );
+        const interruptedFiber = yield* a
+          .call("delegate_task", {
+            task: "Run interrupt check.",
+            role: "review",
+            target: {
+              environmentId: box.environmentId,
+              providerInstanceId: instanceId,
+              model: "gpt-5.4",
+            },
+            mode: "async",
+            clientRequestId: "remote-interrupt-role",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(reachedPeer);
+        yield* Fiber.interrupt(interruptedFiber);
+        yield* Ref.set(thread.afterLaunch, Effect.void);
+        yield* Deferred.succeed(releasePeer, undefined);
+
+        yield* a.settings.updateSettings({ delegateRoles: { review: { enabled: false } } });
+        // A transient "did not run there" retry must NOT evict the pending launch once the first attempt may have reached the peer.
+        yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+        const transientInterruptRetry = yield* a.call("delegate_task", {
+          task: "Run interrupt check.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-interrupt-role",
+        });
+        expect(transientInterruptRetry.isError).toBe(true);
+        const transientInterruptBlock = transientInterruptRetry.content[0];
+        expect(
+          transientInterruptBlock?.type === "text" ? transientInterruptBlock.text : "",
+        ).toContain("did not run there");
+        yield* Ref.set(b.descriptor, box);
+        const recoveredInterrupt = yield* a.call("delegate_task", {
+          task: "Run interrupt check.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-interrupt-role",
+        });
+        expect(recoveredInterrupt.isError, JSON.stringify(recoveredInterrupt.content)).toBe(false);
+
+        // (b) Post-send local dispatch failure preserves pending launch even when role is disabled and a transient retry fails before recovery.
+        yield* a.settings.updateSettings({
+          delegateRoles: { review: { enabled: true, prompt: "Check edge cases." } },
+        });
+        const { dispatch } = a.orchestrator;
+        let failedOnce = false;
+        const dispatchSpy = vi.spyOn(a.orchestrator, "dispatch").mockImplementation((command) => {
+          if (!failedOnce && command.type === "delegated_task.remote.request") {
+            failedOnce = true;
+            return Effect.fail(
+              new Orchestrator.OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+              }),
+            );
+          }
+          return dispatch(command);
+        });
+        const failedRecord = yield* a.call("delegate_task", {
+          task: "Run dispatch-fail check.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-dispatch-fail-role",
+        });
+        expect(failedRecord.isError).toBe(true);
+        dispatchSpy.mockRestore();
+
+        yield* a.settings.updateSettings({ delegateRoles: { review: { enabled: false } } });
+        yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+        const transientDispatchRetry = yield* a.call("delegate_task", {
+          task: "Run dispatch-fail check.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            projectId: boxProject,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-dispatch-fail-role",
+        });
+        expect(transientDispatchRetry.isError).toBe(true);
+        const transientDispatchBlock = transientDispatchRetry.content[0];
+        expect(
+          transientDispatchBlock?.type === "text" ? transientDispatchBlock.text : "",
+        ).toContain("did not run there");
+        yield* Ref.set(b.descriptor, box);
+        const recoveredDispatch = yield* a.call("delegate_task", {
+          task: "Run dispatch-fail check.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-dispatch-fail-role",
+        });
+        expect(recoveredDispatch.isError, JSON.stringify(recoveredDispatch.content)).toBe(false);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "propagates known.role on follow-up and answeredRequestId tasks even after the role is disabled",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { thread, a } = yield* setupDelegation({ startRemote: true });
+        yield* a.settings.updateSettings({ delegateRoles: { review: {} } });
+
+        const delegatedResult = yield* a.call("delegate_task", {
+          task: "Run the full suite on the box.",
+          role: "review",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: "remote-role-followup-init",
+        });
+        expect(delegatedResult.isError, JSON.stringify(delegatedResult.content)).toBe(false);
+        const delegated = delegatedResult.structuredContent as {
+          taskId: NodeId;
+          remoteChild: { threadId: ThreadId };
+        };
+        yield* Ref.set(thread.reply, "Initial run complete.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        yield* taskResult(a, delegated.taskId);
+
+        const remoteThreadId = delegated.remoteChild.threadId;
+        yield* a.orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("command:create:box-role-followup"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: remoteThreadId,
+          projectId: boxProject,
+          title: "Suite on the box",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* Ref.set(thread.real, a.threads);
+
+        // Disable the role after initial delegation; follow-up and answeredRequestId tasks must still propagate it.
+        yield* a.settings.updateSettings({ delegateRoles: { review: { enabled: false } } });
+
+        const followUpSent = yield* a.call("t3_thread_send", {
+          environmentId: box.environmentId,
+          threadId: remoteThreadId,
+          message: "Now run the slow suite too.",
+        });
+        expect(followUpSent.isError, JSON.stringify(followUpSent.content)).toBe(false);
+        const followUpTaskId = (followUpSent.structuredContent as { taskId?: NodeId }).taskId;
+        expect(followUpTaskId).toBeDefined();
+
+        const boxRun = (yield* a.orchestrator.getThreadProjection(remoteThreadId)).runs[0]!;
+        const { request } = yield* askThere(a, remoteThreadId, "message", true);
+        yield* taskResult(a, followUpTaskId!);
+
+        const answered = yield* answerThere(a, remoteThreadId, request.id);
+        expect(answered.isError, JSON.stringify(answered.content)).toBe(false);
+        const answeredTaskId = (answered.structuredContent as { taskId?: NodeId }).taskId;
+        expect(answeredTaskId).toBeDefined();
+
+        const { subagents } = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        expect(subagents.find((task) => task.id === followUpTaskId)?.role).toBe("review");
+        expect(subagents.find((task) => task.id === answeredTaskId)?.role).toBe("review");
+        void boxRun;
+      }),
+    ).pipe(
+      Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.forever),
+      Effect.provide(NodeHttpServer.layerTest),
+    ),
 );
 
 it.effect("preserves remote observation guards with no active parent run", () =>
@@ -1720,16 +2099,14 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
 
       const result = yield* a.call("delegate_task", {
         task: "Review the diff.",
-        role: "review",
+        role: "reviewer",
         target: { environmentId: box.environmentId },
         clientRequestId: "review-on-box",
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       const { taskId } = result.structuredContent as { taskId: NodeId };
-      // The role reaches the thread there, as it does a child here.
-      expect(yield* Ref.get(thread.message)).toBe(
-        "Act as the review sub-agent for this task.\n\nReview the diff.",
-      );
+      // A built-in role with no configured prompt passes the task verbatim.
+      expect(yield* Ref.get(thread.message)).toBe("Review the diff.");
 
       // A reply longer than one read, then a later run's reply on the same thread.
       const long = "x".repeat(45_000);

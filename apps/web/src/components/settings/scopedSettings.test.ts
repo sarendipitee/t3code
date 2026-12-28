@@ -1,7 +1,8 @@
 import { scopedSettingsAreMixed } from "@t3tools/client-runtime/scoped-settings";
 import { EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
   type ServerSettings,
@@ -10,7 +11,7 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Cause from "effect/Cause";
-import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
+import { resolveProjectSettings, resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -20,15 +21,20 @@ import {
   applyPendingScopedWrites,
   createScopedSettingsWriter,
   listProjectOverrides,
+  listScopedDelegateRoles,
   pendingScopedWritesAtom,
   persistScopedSettingsPatch,
+  planDelegateRoleModelReset,
   planScopedSettingsClear,
   planScopedSettingsPatch,
+  resolveScopedDelegateRoleState,
   resolveScopedSettingsTargets,
   scopedSettingsSource,
   selectScopedSettingsEnvironments,
+  type ScopedSettingsPatch,
 } from "./scopedSettings";
 import { resolveSettingsScope } from "./settingsScope";
+import { targetsLackingModel } from "./useScopedModelAvailability";
 import { useUpdateScopedSettings } from "./useScopedSettings";
 
 const hook = vi.hoisted(() => ({
@@ -917,6 +923,7 @@ describe("model selection patches at project scope", () => {
       projectSettingsOverrides: {
         [projectId]: {
           defaultModelSelection: saved,
+          defaultDelegateModelSelection: saved,
           sourceControlWriterModelSelection: saved,
           reviewGuideModelSelection: saved,
           textGenerationModelSelection: saved,
@@ -929,15 +936,502 @@ describe("model selection patches at project scope", () => {
   it("replaces old options when changing model selections", () => {
     const plan = planScopedSettingsPatch(checkout, [customized], {
       defaultModelSelection: { instanceId: claude, model: "claude-opus-4-8" },
+      defaultDelegateModelSelection: { instanceId: claude, model: "claude-opus-4-8" },
       sourceControlWriterModelSelection: { instanceId: codex, model: "gpt-5.6-mini" },
       reviewGuideModelSelection: { instanceId: codex, model: "gpt-5.6-mini" },
       textGenerationModelSelection: { instanceId: claude, model: "claude-sonnet-4-6" },
     });
     expect(plan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]).toEqual({
       defaultModelSelection: { instanceId: claude, model: "claude-opus-4-8" },
+      defaultDelegateModelSelection: { instanceId: claude, model: "claude-opus-4-8" },
       sourceControlWriterModelSelection: { instanceId: codex, model: "gpt-5.6-mini" },
       reviewGuideModelSelection: { instanceId: codex, model: "gpt-5.6-mini" },
       textGenerationModelSelection: { instanceId: claude, model: "claude-sonnet-4-6" },
     });
+  });
+});
+
+describe("listScopedDelegateRoles", () => {
+  const withCustom = environment("With", {
+    settings: { delegateRoles: { security: { description: "audit auth" } } },
+  });
+  const withoutCustom = environment("Without", { settings: { delegateRoles: {} } });
+  const withTarget = { settings: withCustom.serverConfig!.settings };
+  const withoutTarget = { settings: withoutCustom.serverConfig!.settings };
+
+  it("includes custom roles from every target and flags a missing custom role", () => {
+    const scoped = listScopedDelegateRoles(withoutTarget, [withoutTarget, withTarget]);
+    expect(scoped.map(({ role }) => role.id)).toEqual([
+      "explorer",
+      "implementer",
+      "verifier",
+      "reviewer",
+      "advisor",
+      "security",
+    ]);
+    expect(scoped.find(({ role }) => role.id === "security")?.missingFromSomeTarget).toBe(true);
+    expect(scoped.find(({ role }) => role.id === "reviewer")?.missingFromSomeTarget).toBe(false);
+  });
+
+  it("keeps single-target ordering and state", () => {
+    const scoped = listScopedDelegateRoles(withTarget, [withTarget]);
+    expect(scoped.map(({ role }) => role.id)).toEqual([
+      "explorer",
+      "implementer",
+      "verifier",
+      "reviewer",
+      "advisor",
+      "security",
+    ]);
+    expect(scoped.every(({ missingFromSomeTarget }) => !missingFromSomeTarget)).toBe(true);
+  });
+
+  it("tolerates prototype-named roles and null prompts", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const env = environment("Proto", {
+      settings: {
+        delegateRoles: {
+          constructor: { modelSelection: { instanceId, model: "gpt-5.4" } },
+          reviewer: { prompt: null },
+        },
+      },
+    });
+    const target = { settings: env.serverConfig!.settings };
+    const scoped = listScopedDelegateRoles(target, [target]);
+    expect(scoped.find(({ role }) => role.id === "constructor")?.role.modelSelection).toEqual({
+      instanceId,
+      model: "gpt-5.4",
+    });
+    expect(scoped.find(({ role }) => role.id === "reviewer")?.role.prompt).toBeNull();
+  });
+
+  it("tracks mixed role fields independently and compares model options by value", () => {
+    const codex = ProviderInstanceId.make("codex");
+    const withModel = environment("WithModel", {
+      settings: {
+        delegateRoles: {
+          reviewer: {
+            modelSelection: {
+              instanceId: codex,
+              model: "gpt-5.4",
+              options: [
+                { id: "effort", value: "high" },
+                { id: "fast", value: true },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const reorderedOptions = environment("Reordered", {
+      settings: {
+        delegateRoles: {
+          reviewer: {
+            modelSelection: {
+              instanceId: codex,
+              model: "gpt-5.4",
+              options: [
+                { id: "fast", value: true },
+                { id: "effort", value: "high" },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const withoutModel = environment("WithoutModel", {
+      settings: { delegateRoles: {} },
+    });
+
+    const targetWithModel = { settings: withModel.serverConfig!.settings };
+    const targetReordered = { settings: reorderedOptions.serverConfig!.settings };
+    const targetWithoutModel = { settings: withoutModel.serverConfig!.settings };
+
+    const reviewerDiffModel = listScopedDelegateRoles(targetWithModel, [
+      targetWithModel,
+      targetWithoutModel,
+    ]).find(({ role }) => role.id === "reviewer")!;
+    expect(
+      resolveScopedDelegateRoleState(
+        targetWithModel,
+        [targetWithModel, targetWithoutModel],
+        reviewerDiffModel,
+      ),
+    ).toEqual({
+      enabledMixed: false,
+      modelMixed: true,
+      promptMixed: false,
+      detailsMixed: false,
+      hasAnyModelOverride: true,
+    });
+
+    const reviewerSameModel = listScopedDelegateRoles(targetWithModel, [
+      targetWithModel,
+      targetReordered,
+    ]).find(({ role }) => role.id === "reviewer")!;
+    expect(
+      resolveScopedDelegateRoleState(
+        targetWithModel,
+        [targetWithModel, targetReordered],
+        reviewerSameModel,
+      ).modelMixed,
+    ).toBe(false);
+  });
+});
+
+describe("delegateRoles patches at environment and project scope", () => {
+  const codex = ProviderInstanceId.make("codex");
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const saved = {
+    instanceId: codex,
+    model: "gpt-5.6",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  const savedImplementation = {
+    instanceId: claude,
+    model: "claude-opus-4-8",
+    options: [{ id: "effort", value: "max" }],
+  };
+
+  it("merges role entries without leaking options and deletes null roles at environment/all scope", () => {
+    const envWithRoles = environment("Server", {
+      settings: {
+        delegateRoles: {
+          reviewer: { modelSelection: saved, prompt: "Review the diff." },
+          security: { modelSelection: savedImplementation, description: "audit auth" },
+        },
+      },
+    });
+    const otherEnv = environment("Laptop", {
+      settings: {
+        delegateRoles: {
+          reviewer: { modelSelection: saved },
+        },
+      },
+    });
+    const envScope = resolveSettingsScope(
+      { machine: envWithRoles.environmentId },
+      [],
+      [envWithRoles, otherEnv],
+    );
+    const patch: ScopedSettingsPatch = {
+      delegateRoles: {
+        reviewer: { modelSelection: { instanceId: claude, model: "claude-sonnet-4-6" } },
+        security: null,
+      },
+    };
+
+    const envPlan = planScopedSettingsPatch(envScope, [envWithRoles, otherEnv], patch);
+    expect(envPlan.serverWrites).toHaveLength(1);
+    expect(envPlan.serverWrites[0]?.patch).toEqual(patch);
+    const updated = applyServerSettingsPatch(
+      envWithRoles.serverConfig!.settings,
+      envPlan.serverWrites[0]!.patch,
+    );
+    expect(updated.delegateRoles).toEqual({
+      reviewer: {
+        modelSelection: { instanceId: claude, model: "claude-sonnet-4-6" },
+        prompt: "Review the diff.",
+      },
+    });
+    expect(updated.delegateRoles.reviewer?.modelSelection?.options).toBeUndefined();
+
+    const allScope = resolveSettingsScope({}, [], [envWithRoles, otherEnv]);
+    const allPlan = planScopedSettingsPatch(allScope, [envWithRoles, otherEnv], patch);
+    expect(allPlan.serverWrites).toHaveLength(2);
+    for (const write of allPlan.serverWrites) {
+      expect(write.patch).toEqual(patch);
+      const next = applyServerSettingsPatch(write.previous, write.patch);
+      expect(next.delegateRoles.reviewer?.modelSelection).toEqual({
+        instanceId: claude,
+        model: "claude-sonnet-4-6",
+      });
+      expect("security" in next.delegateRoles).toBe(false);
+    }
+  });
+
+  it("keeps explicit inheritance when resetting a project role model with no environment model", () => {
+    const projectOnlyModel = environment("Server", {
+      settings: {
+        delegateRoles: { reviewer: { prompt: "Environment review prompt." } },
+        projectSettingsOverrides: {
+          [projectId]: { delegateRoles: { reviewer: { modelSelection: saved } } },
+        },
+      },
+    });
+
+    const plan = planScopedSettingsPatch(checkout, [projectOnlyModel], {
+      delegateRoles: { reviewer: { modelSelection: null } },
+    });
+    const override =
+      plan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]?.delegateRoles;
+    expect(override).toEqual({ reviewer: { modelSelection: null } });
+
+    const applied = applyServerSettingsPatch(
+      projectOnlyModel.serverConfig!.settings,
+      plan.serverWrites[0]!.patch,
+    );
+    expect(
+      resolveProjectSettings(applied, projectId).settings.delegateRoles.reviewer?.modelSelection,
+    ).toBeNull();
+  });
+
+  it("updates and suppresses roles at project scope without copying unrelated environment roles or leaking options", () => {
+    const customized = environment("Server", {
+      settings: {
+        delegateRoles: {
+          research: { modelSelection: saved, prompt: "Environment research prompt." },
+          reviewer: { modelSelection: saved, prompt: "Environment review prompt." },
+        },
+        projectSettingsOverrides: {
+          [projectId]: {
+            delegateRoles: {
+              reviewer: { modelSelection: saved },
+              test: { modelSelection: savedImplementation, prompt: "Project test prompt." },
+            },
+          },
+        },
+      },
+    });
+
+    const updatePlan = planScopedSettingsPatch(checkout, [customized], {
+      delegateRoles: {
+        reviewer: {
+          modelSelection: { instanceId: claude, model: "claude-sonnet-4-6" },
+          prompt: "Project review prompt.",
+          description: "Project review description",
+        },
+      },
+    });
+    const updateOverride =
+      updatePlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]?.delegateRoles;
+    expect(updateOverride).toEqual({
+      reviewer: {
+        modelSelection: { instanceId: claude, model: "claude-sonnet-4-6" },
+        prompt: "Project review prompt.",
+        description: "Project review description",
+      },
+      test: { modelSelection: savedImplementation, prompt: "Project test prompt." },
+    });
+    expect(updateOverride && "research" in updateOverride).toBe(false);
+    expect(updateOverride?.reviewer?.modelSelection?.options).toBeUndefined();
+
+    const nullPlan = planScopedSettingsPatch(checkout, [customized], {
+      delegateRoles: {
+        research: null,
+        test: null,
+      },
+    });
+    const nullOverride =
+      nullPlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]?.delegateRoles;
+    expect(nullOverride).toEqual({
+      reviewer: { modelSelection: saved },
+      research: null,
+    });
+    expect(nullOverride && "test" in nullOverride).toBe(false);
+
+    const applied = applyServerSettingsPatch(
+      customized.serverConfig!.settings,
+      nullPlan.serverWrites[0]!.patch,
+    );
+    expect(resolveProjectSettings(applied, projectId).settings.delegateRoles).toEqual({
+      reviewer: { modelSelection: saved, prompt: "Environment review prompt." },
+    });
+  });
+
+  it("omits delegateRoles when deleting the last project-only role and skips already-inheriting targets on reset", () => {
+    const withProjectRole = environment("Server", {
+      settings: {
+        delegateRoles: {},
+        projectSettingsOverrides: {
+          [projectId]: { delegateRoles: { docs: { description: "docs" } } },
+        },
+      },
+    });
+    const deletePlan = planScopedSettingsPatch(checkout, [withProjectRole], {
+      delegateRoles: { docs: null },
+    });
+    const deleteOverride = deletePlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId];
+    expect(deleteOverride).toEqual({});
+    expect(deleteOverride && "delegateRoles" in deleteOverride).toBe(false);
+
+    const projectAId = ProjectId.make("project-a");
+    const projectBId = ProjectId.make("project-b");
+    const envA = environment("EnvA", {
+      settings: {
+        delegateRoles: {},
+        projectSettingsOverrides: {
+          [projectAId]: { delegateRoles: { reviewer: { modelSelection: saved } } },
+        },
+      },
+    });
+    const envB = environment("EnvB", {
+      settings: { delegateRoles: {} },
+    });
+    const projectScope = {
+      kind: "project" as const,
+      group: {} as never,
+      environmentId: null,
+      label: "Shared",
+      members: [
+        { environmentId: envA.environmentId, id: projectAId, label: "EnvA" } as never,
+        { environmentId: envB.environmentId, id: projectBId, label: "EnvB" } as never,
+      ],
+      environmentIds: [envA.environmentId, envB.environmentId],
+    };
+    const resetPlan = planDelegateRoleModelReset(projectScope, [envA, envB], "reviewer");
+    expect(resetPlan.serverWrites).toHaveLength(1);
+    expect(resetPlan.serverWrites[0]?.environmentId).toBe(envA.environmentId);
+    expect(
+      resetPlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectAId]?.delegateRoles,
+    ).toEqual({ reviewer: { modelSelection: null } });
+  });
+
+  it("checks delegation model availability without text-generation filtering and across delegateRoles", () => {
+    const antigravity = ProviderInstanceId.make("antigravity");
+    const envA = environment("EnvA", {
+      settings: {
+        providerInstances: {
+          [antigravity]: {
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+            config: {},
+          },
+        },
+      },
+    });
+    const envB = environment("EnvB");
+    const targets = resolveScopedSettingsTargets(resolveSettingsScope({}, [], [envA, envB]), [
+      envA,
+      envB,
+    ]);
+    const antigravityProvider: ServerProvider = {
+      instanceId: antigravity,
+      driver: ProviderDriverKind.make("antigravity"),
+      enabled: true,
+      status: "ready",
+      installed: true,
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      supportsTextGeneration: false,
+      slashCommands: [],
+      skills: [],
+      models: [{ slug: "gemini-3-pro", name: "Gemini 3 Pro", isCustom: false, capabilities: null }],
+    };
+    const providersByEnv = new Map<EnvironmentId, readonly ServerProvider[]>([
+      [envA.environmentId, [antigravityProvider]],
+      [envB.environmentId, []],
+    ]);
+    const readProviders = (environmentId: EnvironmentId) => providersByEnv.get(environmentId);
+
+    const defaultLacking = targetsLackingModel(
+      targets,
+      targets[0]!,
+      { defaultDelegateModelSelection: { instanceId: antigravity, model: "gemini-3-pro" } },
+      readProviders,
+    );
+    expect(defaultLacking.map((target) => target.environmentId)).toEqual([envB.environmentId]);
+
+    const roleLacking = targetsLackingModel(
+      targets,
+      targets[0]!,
+      {
+        delegateRoles: {
+          reviewer: { modelSelection: { instanceId: antigravity, model: "gemini-3-pro" } },
+        },
+      },
+      readProviders,
+    );
+    expect(roleLacking.map((target) => target.environmentId)).toEqual([envB.environmentId]);
+  });
+
+  it("does not misreport normalized built-in role enablement as dropped while still catching old servers", async () => {
+    const disabledEnv = environment("Disabled", {
+      settings: { delegateRoles: { reviewer: { enabled: false } } },
+    });
+    const enabledEnv = environment("Enabled", {
+      settings: { delegateRoles: {} },
+    });
+    const allTargets = resolveSettingsScope({}, [], [disabledEnv, enabledEnv]);
+    const persistWith =
+      (dropForId?: EnvironmentId) =>
+      async ({
+        environmentId,
+        input,
+      }: {
+        environmentId: EnvironmentId;
+        input: { patch: ServerSettingsPatch };
+      }) => {
+        const previous =
+          environmentId === disabledEnv.environmentId
+            ? disabledEnv.serverConfig!.settings
+            : enabledEnv.serverConfig!.settings;
+        const value =
+          environmentId === dropForId ? previous : applyServerSettingsPatch(previous, input.patch);
+        return { _tag: "Success" as const, value };
+      };
+
+    // Enabling a mixed built-in role across two up-to-date servers normalizes to {} on both.
+    const normalized = await persistScopedSettingsPatch(
+      planScopedSettingsPatch(allTargets, [disabledEnv, enabledEnv], {
+        delegateRoles: { reviewer: { enabled: true } },
+      }),
+      persistWith(),
+      vi.fn(),
+    );
+    expect(normalized.failedEnvironments).toEqual([]);
+    expect(normalized.savedEnvironmentCount).toBe(2);
+
+    // An older server that ignores delegateRoles still fails dropped-key detection (including empty custom role).
+    const droppedCustom = await persistScopedSettingsPatch(
+      planScopedSettingsPatch(allTargets, [disabledEnv, enabledEnv], {
+        delegateRoles: { qa: {} },
+      }),
+      persistWith(enabledEnv.environmentId),
+      vi.fn(),
+    );
+    expect(droppedCustom.failedEnvironments).toHaveLength(1);
+    expect(droppedCustom.failedEnvironments[0]?.label).toBe("Enabled");
+  });
+
+  it("detects older-server drops for project-scoped null and empty delegation overrides", async () => {
+    const saved = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const envWithDefaults = environment("Server", {
+      settings: {
+        defaultDelegateModelSelection: saved,
+        delegateRoles: {
+          qa: { description: "qa" },
+          reviewer: { modelSelection: saved },
+        },
+      },
+    });
+    const projectOnly = resolveSettingsScope(
+      { project: group.projectKey, machine: envWithDefaults.environmentId },
+      [group],
+      [envWithDefaults],
+    );
+    const oldServerPersist = async () => ({
+      _tag: "Success" as const,
+      value: envWithDefaults.serverConfig!.settings,
+    });
+    const newServerPersist = async ({ input }: { input: { patch: ServerSettingsPatch } }) => ({
+      _tag: "Success" as const,
+      value: applyServerSettingsPatch(envWithDefaults.serverConfig!.settings, input.patch),
+    });
+
+    const patches: readonly ScopedSettingsPatch[] = [
+      { delegateRoles: { qa: null } },
+      { delegateRoles: { reviewer: { modelSelection: null } } },
+      { delegateRoles: { docs: {} } },
+      { defaultDelegateModelSelection: null },
+    ];
+    for (const patch of patches) {
+      const plan = planScopedSettingsPatch(projectOnly, [envWithDefaults], patch);
+      const dropped = await persistScopedSettingsPatch(plan, oldServerPersist, vi.fn());
+      expect(dropped.failedEnvironments).toHaveLength(1);
+      const accepted = await persistScopedSettingsPatch(plan, newServerPersist, vi.fn());
+      expect(accepted.failedEnvironments).toEqual([]);
+    }
   });
 });

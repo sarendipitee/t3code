@@ -26,6 +26,7 @@ import {
   createScopedSettingsWriter,
   narrowSettingsScope,
   pendingScopedWritesAtom,
+  planDelegateRoleModelReset,
   planProjectOverridesClear,
   planScopedSettingsClear,
   planScopedSettingsPatch,
@@ -66,7 +67,8 @@ function useRunScopedPlan() {
     environments: Parameters<typeof writeScopedSettings>[0],
     planner: Parameters<typeof writeScopedSettings>[1],
     onFailed?: () => void,
-  ) => {
+    onSavedEnvironments?: (environmentIds: ReadonlyArray<EnvironmentId>) => void,
+  ): Promise<boolean> => {
     const plan = planner(environments);
     if (plan.unavailableReason) {
       toastManager.add({
@@ -75,7 +77,7 @@ function useRunScopedPlan() {
         description: plan.unavailableReason,
       });
       onFailed?.();
-      return;
+      return Promise.resolve(false);
     }
     const save = {};
     const settle = (environmentId: EnvironmentId, saved?: ServerSettings) =>
@@ -91,7 +93,7 @@ function useRunScopedPlan() {
       ...writes,
       ...plan.serverWrites.map((write) => ({ ...write, save, plan: planner })),
     ]);
-    void writeScopedSettings(
+    return writeScopedSettings(
       environments,
       planner,
       async (request) => {
@@ -123,7 +125,10 @@ function useRunScopedPlan() {
       },
       persistClientSettingsPatch,
     ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount }) => {
-      if (failedEnvironments.length === 0) return;
+      if (savedEnvironments.length > 0) {
+        onSavedEnvironments?.(savedEnvironments.map(({ environmentId }) => environmentId));
+      }
+      if (failedEnvironments.length === 0) return true;
       onFailed?.();
       toastManager.add({
         type: "error",
@@ -144,6 +149,7 @@ function useRunScopedPlan() {
             : []),
         ].join("\n"),
       });
+      return false;
     });
   };
 }
@@ -158,10 +164,20 @@ export function useUpdateScopedSettings() {
    */
   return (
     patch: ScopedSettingsPatch,
-    options?: { readonly onFailed?: () => void; readonly source?: ScopedSettingsTarget },
+    options?: {
+      readonly onFailed?: () => void;
+      readonly source?: ScopedSettingsTarget;
+      readonly excludeEnvironmentIds?: ReadonlySet<EnvironmentId>;
+      readonly onSavedEnvironments?: (environmentIds: ReadonlyArray<EnvironmentId>) => void;
+    },
   ) => {
+    const excluded = options?.excludeEnvironmentIds;
+    const activeTargets = excluded?.size
+      ? targets.filter((candidate) => !excluded.has(candidate.environmentId))
+      : targets;
     const source = options?.source ?? target;
-    const lacking = source && targets.length > 1 ? targetsLackingModel(targets, source, patch) : [];
+    const lacking =
+      source && activeTargets.length > 1 ? targetsLackingModel(activeTargets, source, patch) : [];
     if (lacking.length > 0) {
       toastManager.add({
         type: "warning",
@@ -169,9 +185,9 @@ export function useUpdateScopedSettings() {
           msg`Model unavailable on ${{ environments: [...new Set(lacking.map(({ label }) => label))].join(", ") }}. Kept the existing selection there.`,
         ),
       });
-      if (lacking.length === targets.length) {
+      if (lacking.length === activeTargets.length) {
         options?.onFailed?.();
-        return;
+        return Promise.resolve(false);
       }
     }
     const receivingScope =
@@ -179,14 +195,30 @@ export function useUpdateScopedSettings() {
         ? scope
         : narrowSettingsScope(
             scope,
-            targets.filter((candidate) => !lacking.includes(candidate)),
+            activeTargets.filter((candidate) => !lacking.includes(candidate)),
           );
-    run(
+    return run(
       environments,
-      (current) => planScopedSettingsPatch(receivingScope, current, patch, { deviceOnly }, m),
+      (current) =>
+        planScopedSettingsPatch(
+          receivingScope,
+          excluded?.size ? current.filter((env) => !excluded.has(env.environmentId)) : current,
+          patch,
+          { deviceOnly },
+          m,
+        ),
       options?.onFailed,
+      options?.onSavedEnvironments,
     );
   };
+}
+
+export function useResetDelegateRoleModel() {
+  const m = useMessages();
+  const { scope, environments } = useSettingsScope();
+  const run = useRunScopedPlan();
+  return (roleId: string) =>
+    run(environments, (current) => planDelegateRoleModelReset(scope, current, roleId, m));
 }
 
 export function useClearScopedSettings() {

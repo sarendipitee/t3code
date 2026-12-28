@@ -864,8 +864,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     reconcileDiscovery(ctx);
     if (env(piMcpConfig.CAPTAIN_ENV) === "1") return undefined;
     const orchestration = pi.getActiveTools().includes("subagent")
-      ? piMcpConfig.ORCHESTRATION_INSTRUCTIONS
-      : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
+      ? env(piMcpConfig.ORCHESTRATION_INSTRUCTIONS_ENV)?.trim() ||
+        piMcpConfig.ORCHESTRATION_INSTRUCTIONS
+      : env(piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS_ENV)?.trim() ||
+        env(piMcpConfig.ORCHESTRATION_INSTRUCTIONS_ENV)?.trim() ||
+        piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
     const instructions =
       orchestration +
       "\n\n" +

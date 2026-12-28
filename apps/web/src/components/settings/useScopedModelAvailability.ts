@@ -1,4 +1,5 @@
 import { chooseSeparateModel } from "@t3tools/client-runtime/provider-instance-settings";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -50,7 +51,10 @@ function lacksModel(
   },
   clientSettings: ClientSettings,
 ): boolean {
-  const textGeneration = key !== "defaultModelSelection" && key !== "fallbackModelSelection";
+  const textGeneration =
+    key !== "defaultModelSelection" &&
+    key !== "fallbackModelSelection" &&
+    key !== "defaultDelegateModelSelection";
   if (textGeneration) {
     const shownGenerator = textGeneratorForSelection(source.settings, instanceId);
     const generator = textGeneratorForSelection(settings, instanceId);
@@ -93,33 +97,61 @@ export function targetsLackingModel(
   targets: readonly ScopedSettingsTarget[],
   source: ScopedSettingsTarget,
   patch: ServerSettingsPatch,
+  readProviders: (
+    environmentId: EnvironmentId,
+  ) => readonly ServerProvider[] | undefined = readEnvironmentProviders,
 ): readonly ScopedSettingsTarget[] {
-  return Object.keys(patch)
-    .filter(isModelSettingKey)
-    .flatMap((key) => {
-      const { instanceId, model } = patch[key] ?? {};
-      // A reset goes everywhere: a server without the default model falls back by itself.
+  const selections: Array<{
+    readonly key: ModelSettingKey;
+    readonly instanceId: ProviderInstanceId;
+    readonly model: string;
+  }> = [];
+
+  for (const key of Object.keys(patch).filter(isModelSettingKey)) {
+    const { instanceId, model } = patch[key] ?? {};
+    // A reset goes everywhere: a server without the default model falls back by itself.
+    if (
+      instanceId === undefined ||
+      model === undefined ||
+      Equal.equals(patch[key], DEFAULT_SERVER_SETTINGS[key])
+    ) {
+      continue;
+    }
+    selections.push({ key, instanceId, model });
+  }
+
+  for (const rolePatch of Object.values(patch.delegateRoles ?? {})) {
+    const selection = rolePatch?.modelSelection;
+    if (selection != null) {
+      selections.push({
+        key: "defaultDelegateModelSelection",
+        instanceId: selection.instanceId,
+        model: selection.model,
+      });
+    }
+  }
+
+  const lacking = new Set<ScopedSettingsTarget>();
+  for (const { key, instanceId, model } of selections) {
+    const driver = readProviders(source.environmentId)?.find(
+      (provider) => provider.instanceId === instanceId,
+    )?.driver;
+    for (const target of targets) {
       if (
-        instanceId === undefined ||
-        model === undefined ||
-        Equal.equals(patch[key], DEFAULT_SERVER_SETTINGS[key])
-      ) {
-        return [];
-      }
-      const driver = readEnvironmentProviders(source.environmentId)?.find(
-        (provider) => provider.instanceId === instanceId,
-      )?.driver;
-      return targets.filter((target) =>
         lacksModel(
           target,
-          readEnvironmentProviders(target.environmentId),
+          readProviders(target.environmentId),
           key,
           { instanceId, model },
           { settings: source.settings, driver },
           getClientSettings(),
-        ),
-      );
-    });
+        )
+      ) {
+        lacking.add(target);
+      }
+    }
+  }
+  return [...lacking];
 }
 
 /** `chooseSeparateModel` over the selected environments: `preferred`, then each ready provider's. */

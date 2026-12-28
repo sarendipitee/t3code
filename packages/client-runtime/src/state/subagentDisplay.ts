@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { isBuiltinDelegateRole } from "@t3tools/shared/delegateRoles";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { fileDisplayName } from "@t3tools/shared/path";
 import { graphemeCutIndex, trimCutPrefix } from "@t3tools/shared/String";
@@ -70,6 +71,23 @@ export function summarizeSubagentStatuses(
     .filter((key) => counts[key] > 0)
     .map((key) => resolve(SUBAGENT_STATUS_COUNTS[key]({ count: counts[key] })))
     .join(" · ");
+}
+
+const BUILTIN_DELEGATE_ROLE_LABELS = {
+  explorer: msg("Explorer"),
+  implementer: msg("Implementer"),
+  verifier: msg("Verifier"),
+  reviewer: msg("Reviewer"),
+  advisor: msg("Advisor"),
+} as const;
+
+export function formatDelegateRoleLabel(
+  role: string | null | undefined,
+  resolve: M = mSource,
+): string | null {
+  const trimmed = role?.trim();
+  if (!trimmed) return null;
+  return isBuiltinDelegateRole(trimmed) ? resolve(BUILTIN_DELEGATE_ROLE_LABELS[trimmed]) : trimmed;
 }
 
 export function formatSubagentDisplayTitle(title: string): string {

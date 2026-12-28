@@ -13197,6 +13197,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeTaskRef: null,
         prompt: command.task,
         title: command.title ?? null,
+        ...(command.role === undefined ? {} : { role: command.role }),
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
@@ -13408,6 +13409,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly title: string | null;
     readonly driver: OrchestrationV2Subagent["driver"];
     readonly modelSelection: ModelSelection;
+    readonly role?: OrchestrationV2Subagent["role"];
     readonly remoteChild: OrchestrationV2RemoteTaskChild;
     readonly createdBy: OrchestrationV2Subagent["createdBy"];
     readonly completionWake: OrchestrationV2Subagent["completionWake"];
@@ -13479,6 +13481,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeTaskRef: null,
         prompt,
         title: input.title,
+        ...(input.role === undefined ? {} : { role: input.role }),
         model: modelSelection.model,
         modelSelection,
         ...(input.completionWake === undefined ? {} : { completionWake: input.completionWake }),
@@ -14709,6 +14712,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       title: command.title ?? null,
       driver: command.driver,
       modelSelection: command.modelSelection,
+      ...(command.role === undefined ? {} : { role: command.role }),
       remoteChild: command.remoteChild,
       createdBy: "agent",
       completionWake: command.completionWake,

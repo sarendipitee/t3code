@@ -2,7 +2,10 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { resolveSubagentMetadata } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  formatDelegateRoleLabel,
+  resolveSubagentMetadata,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
 import { formatSubagentEffort } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -39,6 +42,7 @@ type MetaSubagent = Pick<
   "threadId" | "childThreadId" | "model" | "modelSelection" | "providerInstanceId" | "remoteChild"
 > & {
   readonly driver?: OrchestrationV2Subagent["driver"] | undefined;
+  readonly role?: OrchestrationV2Subagent["role"] | undefined;
 };
 
 const NO_THREAD_SHELL_ATOM = Atom.make<EnvironmentThreadShell | null>(null);
@@ -361,19 +365,30 @@ function ResolvedSubagentMetadataSegments(props: {
   );
   const branchLabel = m(msg({ context: "field label" })`Branch`);
   const effort = formatSubagentEffort({ modelSlug, modelSelection: selection, provider });
+  const roleLabel = formatDelegateRoleLabel(subagent.role, m);
   return (
     <>
       {props.modelNamedOnce ? (
-        effort ? (
+        effort || roleLabel ? (
           <>
-            <MetaSeparator />
-            <MetaText shrink>{effort}</MetaText>
+            {effort ? (
+              <>
+                <MetaSeparator />
+                <MetaText shrink>{effort}</MetaText>
+              </>
+            ) : null}
+            {roleLabel ? (
+              <>
+                <MetaSeparator />
+                <MetaText shrink>{roleLabel}</MetaText>
+              </>
+            ) : null}
           </>
         ) : null
       ) : (
         <SubagentProviderSegment
           provider={subagentProvider}
-          labels={[modelLabel, ...(effort ? [effort] : [])]}
+          labels={[modelLabel, ...(effort ? [effort] : []), ...(roleLabel ? [roleLabel] : [])]}
         />
       )}
       {workspace.map(({ label, value }) => (

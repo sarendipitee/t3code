@@ -13,6 +13,7 @@ import { projectWorktreeCleanupOverride } from "./worktreeCleanupSettings.ts";
 
 const MODEL_SELECTION_KEYS: ReadonlySet<string> = new Set<ProjectScopedServerSettingKey>([
   "defaultModelSelection",
+  "defaultDelegateModelSelection",
   "sourceControlWriterModelSelection",
   "reviewGuideModelSelection",
   "textGenerationModelSelection",
@@ -20,6 +21,44 @@ const MODEL_SELECTION_KEYS: ReadonlySet<string> = new Set<ProjectScopedServerSet
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+export function mergeScopedDelegateRoles(
+  currentOverride: unknown,
+  patchValue: Record<string, unknown>,
+  environmentRoles: ServerSettings["delegateRoles"] | undefined,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = isPlainObject(currentOverride)
+    ? { ...currentOverride }
+    : {};
+  for (const [role, roleValue] of Object.entries(patchValue)) {
+    if (roleValue === undefined) continue;
+    if (roleValue === null) {
+      if (environmentRoles !== undefined && Object.hasOwn(environmentRoles, role)) {
+        merged[role] = null;
+      } else {
+        delete merged[role];
+      }
+      continue;
+    }
+    if (!isPlainObject(roleValue)) continue;
+    const mergedRole = Object.hasOwn(merged, role) ? merged[role] : undefined;
+    const nextRole: Record<string, unknown> = isPlainObject(mergedRole) ? { ...mergedRole } : {};
+
+    if (roleValue.enabled !== undefined) nextRole.enabled = roleValue.enabled;
+    if (roleValue.description !== undefined) nextRole.description = roleValue.description;
+    if (roleValue.prompt !== undefined) nextRole.prompt = roleValue.prompt;
+    if (roleValue.modelSelection !== undefined) {
+      if (roleValue.modelSelection === null) {
+        // Explicit inheritance blocks an environment role model, including one added later.
+        nextRole.modelSelection = null;
+      } else if (isPlainObject(roleValue.modelSelection)) {
+        nextRole.modelSelection = roleValue.modelSelection;
+      }
+    }
+    merged[role] = nextRole;
+  }
+  return merged;
+}
 
 /**
  * A project's overrides with `patch` applied. Overrides store whole objects, so a patch of some
@@ -43,6 +82,15 @@ export function patchProjectOverrides(
       !isNullableProjectSettingsOverride(key as ProjectScopedServerSettingKey)
     ) {
       delete next[key];
+      continue;
+    }
+    if (key === "delegateRoles" && isPlainObject(value)) {
+      const merged = mergeScopedDelegateRoles(next[key], value, settings.delegateRoles);
+      if (Object.keys(merged).length === 0) {
+        delete next[key];
+      } else {
+        next[key] = merged;
+      }
       continue;
     }
     const base: unknown = effective[key as keyof ServerSettings];
